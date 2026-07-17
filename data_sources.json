@@ -1,0 +1,76 @@
+{
+  "project": "multi_Agent",
+  "description": "行外数据源清单。realtime=true 表示实时/动态接口，需在运行时拉取；realtime=false 表示静态或定期更新的公开资料。",
+  "data_sources": [
+    {
+      "id": "nbs_stats_api",
+      "name": "国家统计局实时API",
+      "url_or_channel": "https://data.stats.gov.cn/",
+      "type": "rest_api",
+      "realtime": true,
+      "used_by_agent": ["research"],
+      "tool": "agents.research + tools.api_client.ApiClient",
+      "notes": "宏观与行业统计指标（产量、价格指数等）"
+    },
+    {
+      "id": "smm_price_api",
+      "name": "上海有色网价格接口",
+      "url_or_channel": "https://www.smm.cn/",
+      "type": "rest_api",
+      "realtime": true,
+      "used_by_agent": ["research"],
+      "tool": "agents.research + tools.api_client.ApiClient",
+      "notes": "大宗/有色及相关材料现货价格"
+    },
+    {
+      "id": "customs_trade",
+      "name": "海关进出口统计",
+      "url_or_channel": "http://www.customs.gov.cn/",
+      "type": "official_stats",
+      "realtime": true,
+      "used_by_agent": ["research"],
+      "tool": "agents.research + tools.api_client.ApiClient",
+      "notes": "进出口量价，支撑供需与外部环境维度"
+    },
+    {
+      "id": "policy_gov_cn",
+      "name": "中国政府网/部委公开政策文本",
+      "url_or_channel": "https://www.gov.cn/",
+      "type": "web_crawl",
+      "realtime": false,
+      "used_by_agent": ["research", "risk_audit"],
+      "tool": "tools.crawler.PolicyCrawler",
+      "notes": "产业政策、监管要求等公开文件抓取"
+    },
+    {
+      "id": "csrc_penalty",
+      "name": "证监会/交易所监管处罚与问询",
+      "url_or_channel": "https://www.csrc.gov.cn/",
+      "type": "official_disclosure",
+      "realtime": false,
+      "used_by_agent": ["research", "risk_audit"],
+      "tool": "tools.crawler.PolicyCrawler",
+      "notes": "诉讼处罚、合规事件证据"
+    },
+    {
+      "id": "cninfo_filings",
+      "name": "巨潮资讯企业公告与财报",
+      "url_or_channel": "https://www.cninfo.com.cn/",
+      "type": "disclosure",
+      "realtime": false,
+      "used_by_agent": ["research", "risk_audit", "chain_evaluation"],
+      "tool": "tools.crawler.PolicyCrawler",
+      "notes": "年报/半年报、供应链披露、成本与经营指标"
+    },
+    {
+      "id": "local_server_data",
+      "name": "赛题服务器本地数据集 /data",
+      "url_or_channel": "/data（产业链.xlsx、企业财报.xlsx、结算链1/2.xlsx、train/test.csv）",
+      "type": "local_file",
+      "realtime": false,
+      "used_by_agent": ["research", "chain_evaluation", "risk_audit"],
+      "tool": null,
+      "notes": "提交服务器内置离线数据，优先于外网拉取"
+    }
+  ]
+}

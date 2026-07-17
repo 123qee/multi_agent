@@ -230,7 +230,7 @@ class RouterAgent:
         if not next_actions and phase == "human_review":
             next_actions = ["提交产品经理人工确认"]
         if not next_actions and phase == "done":
-            next_actions = ["项目已定稿，可归档 PDF"]
+            next_actions = ["项目已定稿，可归档标准文档"]
 
         return plan.model_copy(
             update={
@@ -316,15 +316,15 @@ class RouterAgent:
             AgentTask(
                 task_id="task_report",
                 agent=AgentName.REPORT,
-                title="分层评价并生成 PDF 说明文档",
+                title="分层评价并生成标准格式文档",
                 objective=(
                     "综合链结构、景气度建模（含风险维度）进行分层；"
-                    "生成说明文档并导出 PDF（不含产品建议）；提交人工确认"
+                    "生成标准格式说明文档写入 output/（不含产品建议）；提交人工确认"
                 ),
                 depends_on=report_deps,
                 parallel_group=None,
                 inputs_needed=report_inputs,
-                expected_outputs=["report_draft", "pdf_path"],
+                expected_outputs=["report_draft", "answer_md"],
                 status=TaskStatus.PENDING,
                 priority=4,
             )
@@ -660,7 +660,7 @@ class RouterAgent:
     def _infer_phase(tasks: list[AgentTask], artifacts: dict[str, Any]) -> str:
         if artifacts.get("human_confirmed"):
             return "done"
-        if "report_draft" in artifacts or "pdf_path" in artifacts:
+        if "report_draft" in artifacts or "answer_md" in artifacts:
             return "human_review"
 
         status_map = {t.task_id: t.status for t in tasks}

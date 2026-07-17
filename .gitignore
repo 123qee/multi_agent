@@ -8,3 +8,9 @@ __pycache__/
 .mypy_cache/
 *.pdf
 outputs/
+output/
+.data/
+.data-*/
+*.db
+
+*.zip

@@ -1,0 +1,412 @@
+"""主控 Agent：协调路由 → 检索 → 风险审计 → 景气建模 → 问答报告。"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from agents.chain_evaluation import ChainEvaluationAgent
+from agents.research import ResearchAgent
+from agents.risk_audit import RiskAuditAgent
+from agents.router import RouterAgent
+from schemas.evaluation import ChainEvaluationOutput
+from schemas.project import AgentName, ProjectInput, RouterOutput, TaskStatus
+from schemas.risk import EvidencePack, RiskAuditOutput
+
+from .adapters import ReportAdapter, build_evaluation_inputs
+from .question_parser import QuestionParser
+
+_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_OUTPUT = _ROOT / "output"
+
+
+class OrchestratorAgent:
+    """主控程序 Agent。
+
+    调用链：
+    question → 解析 ProjectInput → Router 规划
+            → Research 证据包 → RiskAudit → ChainEvaluation
+            → Report/问答 → 写入 output/
+    """
+
+    AGENT_NAME = "orchestrator"
+
+    def __init__(
+        self,
+        *,
+        output_dir: str | Path | None = None,
+        use_llm: bool = True,
+    ) -> None:
+        self.output_dir = Path(output_dir) if output_dir else _DEFAULT_OUTPUT
+        self.use_llm = use_llm
+        self.parser = QuestionParser()
+        self.router = RouterAgent(use_llm=use_llm)
+        self.research = ResearchAgent(use_llm=use_llm)
+        self.risk_audit = RiskAuditAgent(use_llm=use_llm)
+        self.chain_eval = ChainEvaluationAgent()
+        self.report = ReportAdapter(use_llm=use_llm)
+
+    def run(self, question: str) -> dict[str, Any]:
+        """执行完整问答流水线，产物写入 output/，返回结果摘要。"""
+        started = datetime.now()
+        run_id = started.strftime("%Y%m%d_%H%M%S")
+        trace: list[dict[str, Any]] = []
+
+        # 1) 问题解析
+        project = self.parser.parse(question, use_llm=self.use_llm)
+        trace.append(
+            {
+                "step": "parse_question",
+                "status": "done",
+                "project_id": project.project_id,
+                "industry_chain": project.industry_chain,
+                "enterprises": project.sample_enterprises,
+            }
+        )
+
+        # 2) 路由规划
+        plan = self.router.plan(project)
+        trace.append(
+            {
+                "step": "router_plan",
+                "status": "done",
+                "phase": plan.global_state.phase,
+                "tasks": [t.task_id for t in plan.tasks],
+                "summary": plan.execution_plan_summary,
+            }
+        )
+
+        artifacts: dict[str, Any] = {}
+        evidence: EvidencePack | None = None
+        risk: RiskAuditOutput | None = None
+        evaluation: ChainEvaluationOutput | None = None
+        errors: list[str] = []
+
+        # 3) 按 Router 任务顺序调度
+        for task in plan.tasks:
+            try:
+                if task.agent == AgentName.RESEARCH:
+                    evidence = self.research.collect(project)
+                    artifacts["evidence_pack"] = evidence.model_dump(mode="json")
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="evidence_pack",
+                        artifact_value={
+                            "status": "ready",
+                            "enterprise_count": len(evidence.enterprises),
+                            "research_source": (evidence.extras or {}).get("source"),
+                        },
+                    )
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "enterprises": len(evidence.enterprises),
+                            "research_source": (evidence.extras or {}).get("source"),
+                            "research_error": getattr(self.research, "last_error", None),
+                            "package_count": (evidence.extras or {}).get(
+                                "research_package_count"
+                            ),
+                        }
+                    )
+
+                elif task.agent == AgentName.RISK_AUDIT:
+                    if evidence is None:
+                        raise RuntimeError("缺少 evidence_pack，无法执行风险审计")
+                    risk = self.risk_audit.audit(evidence)
+                    artifacts["risk_annotations"] = risk.model_dump(mode="json")
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="risk_annotations",
+                        artifact_value={
+                            "chain_risk_score": risk.chain_risk_score,
+                            "annotation_count": len(risk.annotations),
+                        },
+                    )
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "chain_risk_score": risk.chain_risk_score,
+                        }
+                    )
+
+                elif task.agent == AgentName.CHAIN_PROSPERITY:
+                    if evidence is None:
+                        raise RuntimeError("缺少 evidence_pack，无法执行景气建模")
+                    industry, corporate = build_evaluation_inputs(
+                        project, evidence, risk
+                    )
+                    weights = None
+                    if risk is not None:
+                        weights = {
+                            "extras": {
+                                "risk_weight_by_name": risk.to_model_inputs().get(
+                                    "weight_by_target", {}
+                                )
+                            }
+                        }
+                    evaluation = self.chain_eval.process(
+                        industry, corporate, weights
+                    )
+                    artifacts["prosperity_scores"] = evaluation.model_dump(mode="json")
+                    artifacts["chain_map"] = evaluation.industry_detail.graph_metrics
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="prosperity_scores",
+                        artifact_value={
+                            "industry_score": evaluation.industry_score,
+                            "corporate_count": len(evaluation.corporate_layers),
+                        },
+                    )
+                    # 同步标记 chain_map
+                    plan = plan.model_copy(
+                        update={
+                            "global_state": plan.global_state.model_copy(
+                                update={
+                                    "artifacts": {
+                                        **plan.global_state.artifacts,
+                                        "chain_map": artifacts["chain_map"],
+                                    }
+                                }
+                            )
+                        }
+                    )
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "industry_score": evaluation.industry_score,
+                        }
+                    )
+
+                elif task.agent == AgentName.REPORT:
+                    qa = self.report.answer(
+                        question,
+                        project=project,
+                        plan_summary=plan.execution_plan_summary,
+                        risk=risk,
+                        evaluation=evaluation,
+                        artifacts_meta={
+                            "keys": list(artifacts.keys()),
+                            "phase": plan.global_state.phase,
+                        },
+                    )
+                    artifacts["report_draft"] = qa
+                    artifacts["qa_answer"] = qa.get("answer", "")
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="report_draft",
+                        artifact_value={"ready": True},
+                    )
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "answer_source": qa.get("answer_source"),
+                        }
+                    )
+
+                else:
+                    # 未知 agent：跳过但记录
+                    plan = self._mark_skipped(plan, task.task_id)
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "skipped",
+                            "reason": "orchestrator 未注册执行器",
+                        }
+                    )
+
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{task.task_id}: {exc}")
+                trace.append(
+                    {
+                        "step": task.task_id,
+                        "agent": task.agent.value,
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
+                # 标记失败后继续尝试非依赖任务意义不大，中断后续强依赖
+                break
+
+        # 若报告任务因前置失败未跑，仍尽量生成问答
+        if "report_draft" not in artifacts:
+            qa = self.report.answer(
+                question,
+                project=project,
+                plan_summary=plan.execution_plan_summary,
+                risk=risk,
+                evaluation=evaluation,
+                artifacts_meta={"keys": list(artifacts.keys()), "partial": True},
+            )
+            artifacts["report_draft"] = qa
+            artifacts["qa_answer"] = qa.get("answer", "")
+            trace.append(
+                {
+                    "step": "report_fallback",
+                    "status": "done",
+                    "note": "前置部分失败或跳过，仍生成问答",
+                }
+            )
+
+        finished = datetime.now()
+        result: dict[str, Any] = {
+            "run_id": run_id,
+            "question": question,
+            "project": project.model_dump(mode="json"),
+            "plan_summary": plan.execution_plan_summary,
+            "phase": plan.global_state.phase,
+            "answer": artifacts.get("qa_answer")
+            or (artifacts.get("report_draft") or {}).get("answer", ""),
+            "industry_score": evaluation.industry_score if evaluation else None,
+            "chain_risk_score": risk.chain_risk_score if risk else None,
+            "corporate_layers": [
+                {
+                    "name": c.name,
+                    "score": c.total_score,
+                    "layer": c.layer.value,
+                    "marketing_tags": c.marketing_tags,
+                }
+                for c in (evaluation.corporate_layers if evaluation else [])
+            ],
+            "trace": trace,
+            "errors": errors,
+            "started_at": started.isoformat(timespec="seconds"),
+            "finished_at": finished.isoformat(timespec="seconds"),
+            "duration_sec": round((finished - started).total_seconds(), 2),
+        }
+
+        out_paths = self._write_output(
+            run_id=run_id,
+            question=question,
+            result=result,
+            plan=plan,
+            artifacts=artifacts,
+            evidence=evidence,
+            risk=risk,
+            evaluation=evaluation,
+        )
+        result["output_files"] = {k: str(v) for k, v in out_paths.items()}
+        return result
+
+    @staticmethod
+    def _mark_skipped(plan: RouterOutput, task_id: str) -> RouterOutput:
+        tasks = []
+        for t in plan.tasks:
+            if t.task_id == task_id:
+                tasks.append(t.model_copy(update={"status": TaskStatus.SKIPPED}))
+            else:
+                tasks.append(t)
+        return plan.model_copy(update={"tasks": tasks})
+
+    def _write_output(
+        self,
+        *,
+        run_id: str,
+        question: str,
+        result: dict[str, Any],
+        plan: RouterOutput,
+        artifacts: dict[str, Any],
+        evidence: EvidencePack | None,
+        risk: RiskAuditOutput | None,
+        evaluation: ChainEvaluationOutput | None,
+    ) -> dict[str, Path]:
+        run_dir = self.output_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        paths: dict[str, Path] = {}
+
+        answer_path = run_dir / "answer.md"
+        answer_body = result.get("answer") or ""
+        answer_path.write_text(
+            f"# 问答结果\n\n"
+            f"**Run ID**: `{run_id}`\n\n"
+            f"**问题**: {question}\n\n"
+            f"---\n\n{answer_body}\n",
+            encoding="utf-8",
+        )
+        paths["answer_md"] = answer_path
+
+        result_path = run_dir / "result.json"
+        result_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
+        paths["result_json"] = result_path
+
+        plan_path = run_dir / "plan.json"
+        plan_path.write_text(
+            plan.model_dump_json(indent=2, exclude_none=True),
+            encoding="utf-8",
+        )
+        paths["plan_json"] = plan_path
+
+        if evidence is not None:
+            p = run_dir / "evidence_pack.json"
+            p.write_text(
+                evidence.model_dump_json(indent=2, exclude_none=True),
+                encoding="utf-8",
+            )
+            paths["evidence_pack"] = p
+
+        if risk is not None:
+            p = run_dir / "risk_annotations.json"
+            p.write_text(
+                risk.model_dump_json(indent=2, exclude_none=True),
+                encoding="utf-8",
+            )
+            paths["risk_annotations"] = p
+
+        if evaluation is not None:
+            p = run_dir / "prosperity_scores.json"
+            p.write_text(
+                evaluation.model_dump_json(indent=2, exclude_none=True),
+                encoding="utf-8",
+            )
+            paths["prosperity_scores"] = p
+
+        # 最新一次运行快捷副本
+        latest_dir = self.output_dir / "latest"
+        latest_dir.mkdir(parents=True, exist_ok=True)
+        latest_paths: dict[str, Path] = {}
+        for key, src in list(paths.items()):
+            dest = latest_dir / src.name
+            dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            latest_paths[f"latest_{key}"] = dest
+        paths.update(latest_paths)
+
+        # 索引
+        index_path = self.output_dir / "index.jsonl"
+        with index_path.open("a", encoding="utf-8") as fp:
+            fp.write(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "question": question,
+                        "industry_chain": result.get("project", {}).get(
+                            "industry_chain"
+                        ),
+                        "industry_score": result.get("industry_score"),
+                        "dir": str(run_dir),
+                        "finished_at": result.get("finished_at"),
+                        "errors": result.get("errors"),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        paths["index"] = index_path
+        return paths

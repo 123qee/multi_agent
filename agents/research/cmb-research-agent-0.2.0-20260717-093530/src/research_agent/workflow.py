@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import replace
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from .config import Settings
+from .policy import policy_claims_from_items
+from .qwen import QwenGateway
+from .schemas import (
+    Availability,
+    FieldValue,
+    MissingReason,
+    ResearchPackage,
+    ResearchTask,
+    SourceRun,
+    SubjectType,
+    TaskStatus,
+    utc_now_iso,
+)
+from .sources import DataQuery, SourceRegistry, build_default_registry
+from .storage import SnapshotStore
+from .verification import claims_from_evidence
+
+
+COMPANY_GROUPS = frozenset(
+    {
+        "business_registry",
+        "financial",
+        "qualification",
+        "risk",
+        "patent",
+        "policy",
+        "broker_report",
+        "market",
+    }
+)
+INDUSTRY_GROUPS = frozenset({"macro", "policy", "broker_report", "market", "patent"})
+
+SETTLEMENT_FIELDS = (
+    "transaction_total_12m",
+    "receipt_total_12m",
+    "payment_total_12m",
+    "average_daily_deposit_12m",
+    "receipt_counterparty_count_12m",
+    "payment_counterparty_count_12m",
+)
+
+
+class ResearchWorkflow:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        registry: SourceRegistry | None = None,
+        fixture_path: Path | None = None,
+        store: SnapshotStore | None = None,
+        qwen: QwenGateway | None = None,
+    ) -> None:
+        self.settings = settings or Settings.from_env()
+        self.settings.ensure_directories()
+        self.registry = registry or build_default_registry(self.settings, fixture_path)
+        self.store = store or SnapshotStore(self.settings.data_dir / "research.db")
+        self.qwen = qwen or QwenGateway(self.settings)
+
+    def run(self, task: ResearchTask) -> ResearchPackage:
+        snapshot_key = self._snapshot_key(task)
+        if not task.force_refresh:
+            cached = self.store.get(snapshot_key)
+            if cached is not None:
+                cached["task_id"] = task.task_id
+                cached["request_id"] = task.request_id
+                cached.setdefault("lineage", {})["cache_hit"] = True
+                cached["lineage"]["snapshot_key"] = snapshot_key
+                return ResearchPackage.from_dict(cached)
+
+        groups = self._groups_for(task)
+        as_of = date.fromisoformat(task.as_of_date)
+        query = DataQuery(
+            task=task,
+            groups=groups,
+            symbol=task.symbol,
+            market=task.market,
+            start_date=(as_of - timedelta(days=365)).isoformat(),
+            end_date=task.as_of_date,
+            limit=min(task.document_budget, 500),
+        )
+        all_evidence = []
+        structured_by_group: dict[str, list[dict[str, Any]]] = {}
+        source_runs: list[SourceRun] = []
+        for source in self.registry.select(query):
+            started = time.monotonic()
+            result = self.registry.execute(source, query)
+            duration_ms = int((time.monotonic() - started) * 1000)
+            source_runs.append(
+                SourceRun(
+                    source_id=source.profile.source_id,
+                    status=result.status,
+                    item_count=len(result.evidence),
+                    duration_ms=duration_ms,
+                    error=result.error,
+                    from_cache=result.from_cache,
+                )
+            )
+            all_evidence.extend(result.evidence)
+            for group, payload in result.structured.items():
+                structured_by_group.setdefault(group, []).append(payload)
+
+        claims = claims_from_evidence(task.subject, task.as_of_date, all_evidence)
+        policy_items = self._policies(structured_by_group)
+        claims.extend(
+            policy_claims_from_items(
+                task.subject,
+                task.as_of_date,
+                policy_items,
+                all_evidence,
+            )
+        )
+        claims.sort(key=lambda claim: (claim.predicate, str(claim.value), claim.claim_id))
+        company_profile = self._company_profile(task, structured_by_group, all_evidence)
+        settlement_metrics = self._settlement_metrics(task)
+        policies = policy_items
+        data_gaps = self._data_gaps(groups, structured_by_group, settlement_metrics)
+        broker_coverage = self._broker_coverage(structured_by_group)
+        completed_groups = set(structured_by_group)
+        status = TaskStatus.COMPLETED if groups <= completed_groups else TaskStatus.PARTIAL
+        if not all_evidence and not structured_by_group:
+            status = TaskStatus.FAILED
+        summary, model_lineage = self._summary(task, claims, data_gaps)
+        package = ResearchPackage(
+            task_id=task.task_id,
+            request_id=task.request_id,
+            task_status=status,
+            subject_identity={
+                "subject_id": task.subject_id,
+                "subject": task.subject,
+                "subject_type": task.subject_type.value,
+                "match_confidence": 1.0 if task.subject_id else 0.7,
+            },
+            executive_summary=summary,
+            company_profile=company_profile,
+            settlement_metrics=settlement_metrics,
+            industry_policies=policies,
+            evidence=all_evidence,
+            claims=claims,
+            source_runs=source_runs,
+            source_coverage=self._source_coverage(groups, source_runs, structured_by_group),
+            broker_report_coverage=broker_coverage,
+            conflicts=self._conflicts(claims),
+            data_gaps=data_gaps,
+            methodology={
+                "as_of_date": task.as_of_date,
+                "workflow_version": self.settings.workflow_version,
+                "prompt_version": self.settings.prompt_version,
+                "model_name": self.settings.model_name,
+                "model_api_style": self.settings.qwen_api_style,
+                "confidence_formula": "0.25A+0.20I+0.20C+0.15T+0.10D+0.10E-P",
+                "missing_values_are_not_zero": True,
+            },
+            change_summary={"status": "baseline", "changes": []},
+            lineage={
+                "snapshot_key": snapshot_key,
+                "cache_hit": False,
+                "source_ids": [run.source_id for run in source_runs],
+                "model": model_lineage,
+                "created_at": utc_now_iso(),
+            },
+        )
+        self.store.put(snapshot_key, task.task_id, task.subject, package.to_dict())
+        return package
+
+    def _snapshot_key(self, task: ResearchTask) -> str:
+        stable = {
+            "subject_type": task.subject_type.value,
+            "subject": task.subject,
+            "subject_id": task.subject_id,
+            "symbol": task.symbol,
+            "market": task.market,
+            "questions": sorted(task.research_questions),
+            "as_of_date": task.as_of_date,
+            "depth": task.depth.value,
+            "allowed_source_groups": sorted(task.allowed_source_groups),
+            "output_template": task.output_template,
+            "settlement_authorization": task.settlement_authorization,
+            "source_parameters": task.source_parameters,
+            "workflow_version": self.settings.workflow_version,
+            "prompt_version": self.settings.prompt_version,
+            "model": self.settings.model_name,
+            "model_api_style": self.settings.qwen_api_style,
+        }
+        return SnapshotStore.stable_key(stable)
+
+    @staticmethod
+    def _groups_for(task: ResearchTask) -> frozenset[str]:
+        return COMPANY_GROUPS if task.subject_type is SubjectType.COMPANY else INDUSTRY_GROUPS
+
+    @staticmethod
+    def _company_profile(
+        task: ResearchTask,
+        structured: dict[str, list[dict[str, Any]]],
+        evidence: list[Any],
+    ) -> dict[str, FieldValue]:
+        if task.subject_type is not SubjectType.COMPANY:
+            return {}
+        by_field: dict[str, list[Any]] = {}
+        for item in evidence:
+            if item.field_name:
+                by_field.setdefault(item.field_name, []).append(item)
+        result: dict[str, FieldValue] = {}
+        for group in ("business_registry", "financial", "qualification", "risk", "patent"):
+            for payload in structured.get(group, []):
+                for name, raw in payload.items():
+                    if isinstance(raw, dict) and "value" in raw:
+                        value = raw.get("value")
+                        unit = raw.get("unit")
+                    else:
+                        value, unit = raw, None
+                    ids = tuple(item.evidence_id for item in by_field.get(name, []))
+                    result[name] = FieldValue(
+                        name=name,
+                        value=value,
+                        unit=unit,
+                        as_of_date=task.as_of_date,
+                        evidence_ids=ids,
+                    )
+        required = (
+            "paid_in_capital",
+            "employee_count",
+            "registration_duration_months",
+            "registered_province",
+            "registered_city",
+            "industry_section",
+            "industry_division",
+            "industry_group",
+            "industry_class",
+            "patent_valid_count",
+        )
+        for name in required:
+            result.setdefault(
+                name,
+                FieldValue(
+                    name=name,
+                    as_of_date=task.as_of_date,
+                    missing_reason=MissingReason.NOT_DISCLOSED,
+                ),
+            )
+        return result
+
+    def _settlement_metrics(self, task: ResearchTask) -> dict[str, FieldValue]:
+        authorized = task.settlement_authorization == self.settings.settlement_required_scope
+        reason = MissingReason.SOURCE_UNAVAILABLE if authorized else MissingReason.UNAUTHORIZED
+        status = Availability.TEMPORARILY_UNAVAILABLE if authorized else Availability.UNAUTHORIZED
+        return {
+            name: FieldValue(
+                name=name,
+                value=None,
+                unit="CNY" if "count" not in name else "count",
+                as_of_date=task.as_of_date,
+                missing_reason=reason,
+                permission_status=status,
+                calculation_rule_version="settlement-v1",
+            )
+            for name in SETTLEMENT_FIELDS
+        }
+
+    @staticmethod
+    def _policies(structured: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        policies: list[dict[str, Any]] = []
+        for payload in structured.get("policy", []):
+            if "items" in payload and isinstance(payload["items"], list):
+                policies.extend(payload["items"])
+            elif payload:
+                policies.append(payload)
+        return policies
+
+    @staticmethod
+    def _broker_coverage(structured: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+        reports: list[dict[str, Any]] = []
+        for payload in structured.get("broker_report", []):
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if isinstance(items, list):
+                reports.extend(items)
+        institutions = sorted({str(item.get("institution")) for item in reports if item.get("institution")})
+        return {
+            "report_count": len(reports),
+            "institution_count": len(institutions),
+            "institutions": institutions,
+            "coverage_status": "sufficient" if len(institutions) >= 3 else "insufficient",
+        }
+
+    @staticmethod
+    def _source_coverage(
+        groups: frozenset[str],
+        runs: list[SourceRun],
+        structured: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        return {
+            "planned_groups": sorted(groups),
+            "completed_groups": sorted(structured),
+            "missing_groups": sorted(groups - set(structured)),
+            "source_count": len(runs),
+            "available_source_count": sum(run.status is Availability.AVAILABLE for run in runs),
+        }
+
+    @staticmethod
+    def _data_gaps(
+        groups: frozenset[str],
+        structured: dict[str, list[dict[str, Any]]],
+        settlement: dict[str, FieldValue],
+    ) -> list[dict[str, Any]]:
+        gaps = [
+            {"group": group, "reason": MissingReason.SOURCE_UNAVAILABLE.value}
+            for group in sorted(groups - set(structured))
+        ]
+        if any(item.permission_status is Availability.UNAUTHORIZED for item in settlement.values()):
+            gaps.append({"group": "settlement", "reason": MissingReason.UNAUTHORIZED.value})
+        return gaps
+
+    @staticmethod
+    def _conflicts(claims: list[Any]) -> list[dict[str, Any]]:
+        return [
+            {"claim_id": claim.claim_id, "values": list(claim.conflicts)}
+            for claim in claims
+            if claim.conflicts
+        ]
+
+    def _summary(
+        self, task: ResearchTask, claims: list[Any], data_gaps: list[dict[str, Any]]
+    ) -> tuple[str, dict[str, Any]]:
+        verified = [
+            {
+                "claim_id": claim.claim_id,
+                "predicate": claim.predicate,
+                "value": claim.value,
+                "unit": claim.unit,
+                "confidence": claim.confidence.score,
+                "claim_type": claim.claim_type,
+                "evidence_ids": list(claim.evidence_ids),
+                "verification_status": claim.verification_status,
+            }
+            for claim in claims
+            if claim.confidence.score >= 60
+        ]
+        if not self.qwen.enabled:
+            summary = (
+                f"{task.subject}：获得 {len(claims)} 条可追溯声明，其中 "
+                f"{len(verified)} 条达到中等及以上可信度；存在 {len(data_gaps)} 项数据缺口。"
+            )
+            return summary, {
+                "used": False,
+                "reason": "QWEN_API_KEY/DASHSCOPE_API_KEY not configured",
+            }
+        prompt = (
+            "你是银行对公研究子Agent的报告生成器。只能使用给定声明，不得新增事实。"
+            "政策措施必须区分鼓励、支持、拟实施与强制要求，不得把政策方向写成企业已获得补贴。"
+            "单一官方来源只能表述为该文件载明，不得声称已经多源验证。"
+            "用一段中文概括研究结果，明确数据缺口；在相关句末引用claim_id。\n"
+            f"主体：{task.subject}\n问题：{list(task.research_questions)}\n"
+            f"已验证声明：{json.dumps(verified, ensure_ascii=False)}\n"
+            f"数据缺口：{json.dumps(data_gaps, ensure_ascii=False)}"
+        )
+        try:
+            result = self.qwen.synthesize(prompt, reasoning_effort="medium")
+            if not result.complete or not result.text:
+                raise RuntimeError("incomplete model response")
+            return result.text, {
+                "used": True,
+                "model": result.model,
+                "response_id": result.response_id,
+                "usage": result.usage,
+                "complete": result.complete,
+            }
+        except RuntimeError as exc:
+            summary = (
+                f"{task.subject}：获得 {len(claims)} 条可追溯声明；模型生成失败，"
+                "已返回确定性摘要。"
+            )
+            return summary, {"used": False, "error": str(exc)}

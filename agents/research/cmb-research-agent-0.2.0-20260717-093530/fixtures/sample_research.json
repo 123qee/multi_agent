@@ -1,0 +1,70 @@
+{
+  "subjects": {
+    "demo-company-001": {
+      "business_registry": {
+        "unified_social_credit_code": {
+          "value": "91310000DEMO000001",
+          "title": "企业工商离线测试样本",
+          "source_grade": "S",
+          "source_family": "official-registry"
+        },
+        "registered_capital": {"value": 5000, "unit": "万元"},
+        "paid_in_capital": {"value": 4200, "unit": "万元"},
+        "employee_count": {"value": 286, "unit": "人"},
+        "established_date": {"value": "2016-05-18"},
+        "registration_duration_months": {"value": 122, "unit": "月"},
+        "registered_province": {"value": "上海市"},
+        "registered_city": {"value": "上海市"},
+        "industry_section": {"value": "C 制造业"},
+        "industry_division": {"value": "39 计算机、通信和其他电子设备制造业"},
+        "industry_group": {"value": "397 电子器件制造"},
+        "industry_class": {"value": "3973 集成电路制造"}
+      },
+      "financial": {
+        "revenue_2025": {"value": 128000, "unit": "万元"},
+        "net_profit_2025": {"value": 10800, "unit": "万元"},
+        "total_assets_2025": {"value": 186000, "unit": "万元"},
+        "total_liabilities_2025": {"value": 83000, "unit": "万元"},
+        "operating_cash_flow_2025": {"value": 9200, "unit": "万元"}
+      },
+      "qualification": {
+        "high_tech_enterprise_status": {"value": "有效"},
+        "specialized_sophisticated_sme_status": {"value": "省级"}
+      },
+      "risk": {
+        "active_major_penalty_count": {"value": 0, "unit": "项"},
+        "active_enforcement_count": {"value": 0, "unit": "项"}
+      },
+      "patent": {
+        "patent_application_count": {"value": 168, "unit": "件"},
+        "patent_granted_count": {"value": 112, "unit": "件"},
+        "patent_valid_count": {"value": 96, "unit": "件"},
+        "invention_patent_valid_count": {"value": 61, "unit": "件"}
+      },
+      "policy": {
+        "items": [
+          {
+            "policy_id": "policy-demo-001",
+            "title": "集成电路产业支持政策测试样本",
+            "issuer": "测试主管部门",
+            "status": "effective",
+            "published_at": "2025-01-15",
+            "industry": "集成电路制造"
+          }
+        ]
+      },
+      "broker_report": {
+        "items": [
+          {"institution": "测试券商A", "type": "行业深度", "date": "2026-04-01"},
+          {"institution": "测试券商B", "type": "公司跟踪", "date": "2026-03-15"},
+          {"institution": "测试券商C", "type": "政策点评", "date": "2026-02-20"}
+        ]
+      },
+      "market": {
+        "last_close": {"value": 32.18, "unit": "CNY"}
+      }
+    }
+  },
+  "default": {}
+}
+
