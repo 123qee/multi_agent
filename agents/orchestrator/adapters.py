@@ -270,6 +270,21 @@ class ReportAdapter:
             lines.append("【风险审计】")
             lines.append(f"- 整链风险分：{risk.chain_risk_score}")
             lines.append(f"- 结论摘要：{risk.summary}")
+            if risk.annotations:
+                lines.append("- 风险标注明细：")
+                for ann in risk.annotations[:5]:
+                    lines.append(
+                        f"  · [{ann.risk_level}/{ann.risk_type}] "
+                        f"目标={ann.target}；分={ann.score}；"
+                        f"行动={ann.action}；摘要={ann.summary}"
+                    )
+            if risk.gaps:
+                lines.append("- 证据缺口：")
+                for g in risk.gaps[:5]:
+                    lines.append(
+                        f"  · [{g.severity}] {g.description}"
+                        + (f"；建议：{g.suggested_action}" if g.suggested_action else "")
+                    )
             if risk.enterprise_scores:
                 top = sorted(
                     risk.enterprise_scores.items(),
@@ -286,12 +301,34 @@ class ReportAdapter:
             lines.append("【景气度与企业分层】")
             lines.append(f"- 产业链景气度总分：{evaluation.industry_score}/100")
             lines.append(f"- 摘要：{evaluation.summary}")
-            dim_txt = "；".join(
-                f"{d.label}{d.raw_score}"
-                for d in evaluation.industry_detail.dimensions
+            dims = evaluation.industry_detail.dimensions
+            if dims:
+                lines.append("- 六维得分（含加权贡献）：")
+                for d in dims:
+                    src = "推断" if getattr(d, "inferred", False) else "观测"
+                    lines.append(
+                        f"  · {d.label}={d.raw_score}（权重 {d.weight:.4f}，"
+                        f"加权 {d.weighted_score}，来源={src}）"
+                    )
+            gm = evaluation.industry_detail.graph_metrics or {}
+            if gm:
+                lines.append(
+                    "- 图结构："
+                    f"节点 {gm.get('node_count', '—')}，"
+                    f"边 {gm.get('edge_count', '—')}，"
+                    f"弱连通={gm.get('is_weakly_connected', '—')}，"
+                    f"交易权重合计={gm.get('total_transaction_weight', '—')}"
+                )
+            if evaluation.warnings:
+                lines.append("- 建模容错提示：")
+                for w in evaluation.warnings[:8]:
+                    lines.append(f"  · {w}")
+            lines.append("- 得分形成机制（供深度解读，避免空泛结论）：")
+            lines.extend(
+                self._dimension_mechanism_bullets(
+                    project.industry_chain, evaluation
+                )
             )
-            if dim_txt:
-                lines.append(f"- 六维得分：{dim_txt}")
             if evaluation.corporate_layers:
                 lines.append("- 企业分层：")
                 for c in evaluation.corporate_layers:
@@ -306,6 +343,13 @@ class ReportAdapter:
                             f"  · [{c.layer.value}] {c.name} "
                             f"综合分={c.total_score}；营销标签：{tags}"
                         )
+                    pr = getattr(c, "pagerank", None)
+                    deg = getattr(c, "degree_centrality", None)
+                    if pr is not None or deg is not None:
+                        lines.append(
+                            f"    图指标：PageRank={pr if pr is not None else '—'}，"
+                            f"度中心性={deg if deg is not None else '—'}"
+                        )
             lines.append("")
 
         lines.append("【回答要点】")
@@ -317,7 +361,15 @@ class ReportAdapter:
                 tone = "景气中性略偏强，建议按分层差异化推进合作"
             else:
                 tone = "景气偏弱，宜控制敞口并以观察培育为主"
-            lines.append(f"1. {tone}（景气度 {score}）。")
+            inferred_n = sum(
+                1
+                for d in evaluation.industry_detail.dimensions
+                if getattr(d, "inferred", False)
+            )
+            lines.append(
+                f"1. {tone}（景气度 {score}；其中 {inferred_n} 个维度为推断分，"
+                "解读时需区分观测证据与图结构兜底）。"
+            )
         if risk is not None:
             lines.append(
                 f"2. 风险侧整链分 {risk.chain_risk_score}；"
@@ -344,13 +396,70 @@ class ReportAdapter:
                     else ""
                 )
             )
-        lines.append("4. 详细结构化结果见同目录 JSON 产物。")
+        lines.append(
+            "4. 解读要求：每个关键分数必须落到「观测指标/图指标 → 产业机制 → "
+            "经营连续性含义」，禁止只写「风险高/景气好」等空泛判断。"
+        )
+        lines.append("5. 详细结构化结果见同目录 JSON 产物。")
         return {
             "question": question,
             "answer": "\n".join(lines),
             "industry_chain": project.industry_chain,
             "project_id": project.project_id,
         }
+
+    def _dimension_mechanism_bullets(
+        self,
+        industry_chain: str,
+        evaluation: ChainEvaluationOutput,
+    ) -> list[str]:
+        """为规则草稿补充「分数→机制」提示，供 LLM 深化，避免空泛措辞。"""
+        chain = industry_chain or "该"
+        dim_map = {
+            d.dimension: d for d in evaluation.industry_detail.dimensions
+        }
+        gm = evaluation.industry_detail.graph_metrics or {}
+        nodes = gm.get("node_count")
+        edges = gm.get("edge_count")
+        bullets: list[str] = []
+
+        def _score(key: str) -> str:
+            d = dim_map.get(key)
+            return str(d.raw_score) if d is not None else "—"
+
+        bullets.append(
+            f"  · 断链风险={_score('break_chain_risk')}："
+            f"在{chain}产业链中应解读为「关键节点供应高度依赖 + 替代弹性极低」"
+            f"（如设备工艺认证绑定、车规/先进制程认证周期），"
+            f"而非抽象「容易断链」；当前图规模节点={nodes}、边={edges}，"
+            "稀疏图会放大单点失效半径。"
+        )
+        bullets.append(
+            f"  · 供需匹配={_score('supply_demand_match')}："
+            "应对照产能利用率、在手订单/book-to-bill、制程分化；"
+            "缺观测时的中性分表示「不可知」，不等于供需已平衡。"
+        )
+        bullets.append(
+            f"  · 价值分配={_score('value_distribution')}："
+            "应对照各环节毛利与结算账期结构；"
+            "边极少时均匀度指标易虚高，满分需降权阅读。"
+        )
+        bullets.append(
+            f"  · 传导效率={_score('transmission_efficiency')}："
+            "应对照交期/价格/库存沿上下游的传递时滞；"
+            "两点一线的路径满分多为拓扑伪影。"
+        )
+        bullets.append(
+            f"  · 企业协同度={_score('enterprise_synergy')}："
+            "应对照 PageRank/中心度是否过度堆积在单一节点，"
+            "反映议价与扩产闸门落在谁手里。"
+        )
+        bullets.append(
+            f"  · 外部环境={_score('external_environment')}："
+            "应对照出口管制、产业政策与终端需求脉冲的净效应；"
+            "缺政策情绪时的默认分不是「外部环境已验证中性」。"
+        )
+        return bullets
 
     def _answer_with_llm(
         self,
@@ -362,13 +471,50 @@ class ReportAdapter:
         draft: str,
     ) -> str:
         assert self._llm is not None
-        context = {
+        context: dict[str, Any] = {
             "industry_chain": project.industry_chain,
             "enterprises": project.sample_enterprises,
             "risk_summary": risk.summary if risk else None,
             "chain_risk_score": risk.chain_risk_score if risk else None,
+            "risk_annotations": [
+                {
+                    "target": a.target,
+                    "risk_type": a.risk_type,
+                    "risk_level": a.risk_level,
+                    "score": a.score,
+                    "action": a.action,
+                    "summary": a.summary,
+                    "confidence": getattr(a, "confidence", None),
+                }
+                for a in (risk.annotations if risk else [])
+            ],
+            "risk_gaps": [
+                {
+                    "severity": g.severity,
+                    "description": g.description,
+                    "suggested_action": g.suggested_action,
+                }
+                for g in (risk.gaps if risk else [])
+            ],
             "industry_score": evaluation.industry_score if evaluation else None,
             "eval_summary": evaluation.summary if evaluation else None,
+            "dimensions": [
+                {
+                    "label": d.label,
+                    "dimension": d.dimension,
+                    "raw_score": d.raw_score,
+                    "weight": d.weight,
+                    "weighted_score": d.weighted_score,
+                    "inferred": getattr(d, "inferred", False),
+                }
+                for d in (
+                    evaluation.industry_detail.dimensions if evaluation else []
+                )
+            ],
+            "graph_metrics": (
+                evaluation.industry_detail.graph_metrics if evaluation else None
+            ),
+            "warnings": evaluation.warnings if evaluation else [],
             "layers": [
                 {
                     "name": c.name,
@@ -377,6 +523,8 @@ class ReportAdapter:
                     "scored": c.scored,
                     "notes": c.notes,
                     "tags": c.marketing_tags,
+                    "pagerank": getattr(c, "pagerank", None),
+                    "degree_centrality": getattr(c, "degree_centrality", None),
                 }
                 for c in (evaluation.corporate_layers if evaluation else [])
             ],
@@ -386,11 +534,21 @@ class ReportAdapter:
                 {
                     "role": "system",
                     "content": (
-                        "你是产业链景气度与企业价值评价助手。"
-                        "基于给定结构化结果回答用户问题，要求：中文、简洁、可执行；"
-                        "不要编造未提供的数据；可引用规则草稿中的数字。"
-                        "若企业 scored=false 或 layer=数据不足：必须明确写「数据不足，无法评分」，"
-                        "禁止把缺失说成 0 分、边缘层或经营很差。"
+                        "你是产业链景气度与企业价值评价助手。基于结构化结果回答用户问题。\n"
+                        "写作硬性要求：\n"
+                        "1) 中文；先给总分与分层结论，再逐维解释「为什么是这个分」。\n"
+                        "2) 禁止空泛措辞：不要只写「断链风险高/景气尚可」。必须写成具体机制，"
+                        "例如：卡脖子体现为供应高度依赖与极低替代弹性；"
+                        "以车规级MCU为例——认证周期长且与电气架构绑定，短期无法换商；"
+                        "当监测到单一海外供应商占比极高且交付账期异常缩短时，"
+                        "即便报表稳健也应触发授信降级预警。请用当前产业链的同类具象逻辑。\n"
+                        "3) 每个分数都要挂钩：观测/图指标（利用率、HHI、PageRank、边数等）"
+                        "→ 产业机制 → 对经营连续性/授信的含义。\n"
+                        "4) 明确区分 inferred=true（推断/兜底）与观测分；小样本导致的满分要提示降权。\n"
+                        "5) 不要编造未提供的财务数字；可用产业链常识解释机制，但不得伪造成已检索事实。\n"
+                        "6) 若企业 scored=false 或 layer=数据不足：必须写「数据不足，无法评分」，"
+                        "禁止说成 0 分、边缘层或经营很差。\n"
+                        "7) 可较长、分节；不要输出 JSON。"
                     ),
                 },
                 {
@@ -398,11 +556,11 @@ class ReportAdapter:
                     "content": (
                         f"用户问题：{question}\n\n"
                         f"结构化上下文：{json.dumps(context, ensure_ascii=False)}\n\n"
-                        f"规则草稿：\n{draft}\n\n"
-                        "请给出最终回答（可分点，不要输出 JSON）。"
+                        f"规则草稿（含机制提示，请在此基础上深化，不要只复述罗列）：\n{draft}\n\n"
+                        "请给出最终回答。"
                     ),
                 },
             ],
-            temperature=0.3,
+            temperature=0.35,
         )
         return content.strip()
