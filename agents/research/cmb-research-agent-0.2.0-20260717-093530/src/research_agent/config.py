@@ -39,7 +39,10 @@ class Settings:
     qwen_timeout_seconds: float = float(os.getenv("QWEN_TIMEOUT_SECONDS", "120"))
     qwen_temperature: float = float(os.getenv("QWEN_TEMPERATURE", "0.1"))
     prompt_version: str = os.getenv("RESEARCH_AGENT_PROMPT_VERSION", "v1")
-    workflow_version: str = "v1"
+    workflow_version: str = "v2-retrieval"
+    retrieval_minimum_score: float = float(
+        os.getenv("RETRIEVAL_MINIMUM_SCORE", "50")
+    )
     settlement_required_scope: str = os.getenv(
         "SETTLEMENT_REQUIRED_SCOPE", "settlement:aggregate:read"
     )
@@ -125,6 +128,18 @@ class Settings:
                     if host.strip()
                 ),
             ),
+            "brave_search": SourceSettings(
+                enabled=env_bool("SOURCE_BRAVE_SEARCH_ENABLED", True),
+                token=os.getenv("BRAVE_SEARCH_API_KEY"),
+                requests_per_minute=int(os.getenv("BRAVE_SEARCH_RPM", "6")),
+                timeout_seconds=float(os.getenv("BRAVE_SEARCH_TIMEOUT_SECONDS", "20")),
+            ),
+            "tavily_search": SourceSettings(
+                enabled=env_bool("SOURCE_TAVILY_SEARCH_ENABLED", True),
+                token=os.getenv("TAVILY_API_KEY"),
+                requests_per_minute=int(os.getenv("TAVILY_SEARCH_RPM", "6")),
+                timeout_seconds=float(os.getenv("TAVILY_SEARCH_TIMEOUT_SECONDS", "20")),
+            ),
         }
         return cls(
             data_dir=Path(os.getenv("RESEARCH_AGENT_DATA_DIR", ".data")),
@@ -140,6 +155,7 @@ class Settings:
             qwen_timeout_seconds=float(os.getenv("QWEN_TIMEOUT_SECONDS", "120")),
             qwen_temperature=float(os.getenv("QWEN_TEMPERATURE", "0.1")),
             prompt_version=os.getenv("RESEARCH_AGENT_PROMPT_VERSION", "v1"),
+            retrieval_minimum_score=float(os.getenv("RETRIEVAL_MINIMUM_SCORE", "50")),
             settlement_required_scope=os.getenv(
                 "SETTLEMENT_REQUIRED_SCOPE", "settlement:aggregate:read"
             ),

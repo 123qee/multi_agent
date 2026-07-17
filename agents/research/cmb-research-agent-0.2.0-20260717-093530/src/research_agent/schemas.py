@@ -221,6 +221,12 @@ class ResearchPackage:
     methodology: dict[str, Any]
     change_summary: dict[str, Any]
     lineage: dict[str, Any]
+    industry_chain_assessment: dict[str, Any] = field(default_factory=dict)
+    enterprise_chain_assessment: dict[str, Any] = field(default_factory=dict)
+    audit_materials: dict[str, Any] = field(default_factory=dict)
+    retrieval_report: dict[str, Any] = field(default_factory=dict)
+    industry_chain_scoring: dict[str, Any] = field(default_factory=dict)
+    enterprise_segmentation: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:

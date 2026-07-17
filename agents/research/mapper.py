@@ -238,6 +238,21 @@ def map_packages_to_evidence(
             "research_packages": raw_packages,
             "reputation_briefs": reputation[:10],
             "insufficient_data_enterprises": sorted(set(missing_research)),
+            "industry_chain_scoring": [
+                p.get("industry_chain_scoring")
+                for p in raw_packages
+                if isinstance(p, dict) and p.get("industry_chain_scoring")
+            ],
+            "enterprise_segmentation": [
+                p.get("enterprise_segmentation")
+                for p in raw_packages
+                if isinstance(p, dict) and p.get("enterprise_segmentation")
+            ],
+            "retrieval_reports": [
+                p.get("retrieval_report")
+                for p in raw_packages
+                if isinstance(p, dict) and p.get("retrieval_report")
+            ],
         },
     )
 

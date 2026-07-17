@@ -7,6 +7,7 @@ from typing import Any
 
 from .schemas import ResearchTask
 from .workflow import ResearchWorkflow
+from .evaluation import ResearchQuestionAnsweringAgent
 
 
 class ResearchRequestHandler(BaseHTTPRequestHandler):
@@ -35,7 +36,7 @@ class ResearchRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._authorized():
             return
-        if self.path != "/v1/research":
+        if self.path not in {"/v1/research", "/v1/qa"}:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
         try:
@@ -43,8 +44,15 @@ class ResearchRequestHandler(BaseHTTPRequestHandler):
             if length <= 0 or length > 2_000_000:
                 raise ValueError("invalid request body size")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            task = ResearchTask.from_dict(body)
-            package = self.workflow.run(task)
+            if self.path == "/v1/qa":
+                question = str(body.get("question", "")).strip()
+                package_payload = body.get("research_package")
+                if not question or not isinstance(package_payload, dict):
+                    raise ValueError("question and research_package are required")
+                result = ResearchQuestionAnsweringAgent().answer(package_payload, question)
+            else:
+                task = ResearchTask.from_dict(body)
+                result = self.workflow.run(task).to_dict()
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)})
             return
@@ -54,7 +62,7 @@ class ResearchRequestHandler(BaseHTTPRequestHandler):
                 {"error": "internal_error", "detail": type(exc).__name__},
             )
             return
-        self._json(HTTPStatus.OK, package.to_dict())
+        self._json(HTTPStatus.OK, result)
 
     def log_message(self, format: str, *args: Any) -> None:
         # Avoid writing request bodies or authorization headers to logs.
@@ -89,4 +97,3 @@ def serve(workflow: ResearchWorkflow, host: str = "127.0.0.1", port: int = 8080)
         pass
     finally:
         server.server_close()
-

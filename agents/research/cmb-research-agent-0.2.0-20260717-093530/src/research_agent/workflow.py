@@ -11,6 +11,8 @@ from typing import Any
 from .config import Settings
 from .policy import policy_claims_from_items
 from .qwen import QwenGateway
+from .retrieval import QueryPlanner, RetrievalCleaner
+from .evaluation import MarketingEvaluationCoordinator
 from .schemas import (
     Availability,
     FieldValue,
@@ -24,6 +26,7 @@ from .schemas import (
 )
 from .sources import DataQuery, SourceRegistry, build_default_registry
 from .storage import SnapshotStore
+from .supply_chain import build_supply_chain_outputs
 from .verification import claims_from_evidence
 
 
@@ -65,6 +68,9 @@ class ResearchWorkflow:
         self.registry = registry or build_default_registry(self.settings, fixture_path)
         self.store = store or SnapshotStore(self.settings.data_dir / "research.db")
         self.qwen = qwen or QwenGateway(self.settings)
+        self.query_planner = QueryPlanner()
+        self.retrieval_cleaner = RetrievalCleaner(self.settings.retrieval_minimum_score)
+        self.evaluation_coordinator = MarketingEvaluationCoordinator()
 
     def run(self, task: ResearchTask) -> ResearchPackage:
         snapshot_key = self._snapshot_key(task)
@@ -92,7 +98,15 @@ class ResearchWorkflow:
         structured_by_group: dict[str, list[dict[str, Any]]] = {}
         source_runs: list[SourceRun] = []
         # 按 network_tier 顺序执行：本地 → 内网 → 外网
-        selected = self.registry.select(query)
+        selected_sources = self.registry.select(query)
+        if any(
+            source.profile.source_id in {"brave_search", "tavily_search"}
+            for source in selected_sources
+        ):
+            query = replace(
+                query,
+                search_queries=tuple(self.query_planner.plan(task, self.qwen)),
+            )
         short_circuit = os.getenv("RESEARCH_TIER_SHORT_CIRCUIT", "false").strip().lower() in {
             "1",
             "true",
@@ -101,7 +115,7 @@ class ResearchWorkflow:
         }
         current_tier: int | None = None
         tier_got_signal = False
-        for source in selected:
+        for source in selected_sources:
             tier = int(getattr(source.profile, "network_tier", 2))
             if current_tier is None:
                 current_tier = tier
@@ -130,6 +144,9 @@ class ResearchWorkflow:
             if result.evidence or result.structured:
                 tier_got_signal = True
 
+        all_evidence, retrieval_report = self.retrieval_cleaner.clean(task, all_evidence)
+        retrieval_report["query_plan"] = list(query.search_queries)
+
         claims = claims_from_evidence(task.subject, task.as_of_date, all_evidence)
         policy_items = self._policies(structured_by_group)
         claims.extend(
@@ -146,11 +163,34 @@ class ResearchWorkflow:
         policies = policy_items
         data_gaps = self._data_gaps(groups, structured_by_group, settlement_metrics)
         broker_coverage = self._broker_coverage(structured_by_group)
+        industry_chain, enterprise_chain, audit_materials = build_supply_chain_outputs(
+            task, all_evidence
+        )
+        internal_value = task.source_parameters.get("internal_customer_value_score")
+        evaluation = self.evaluation_coordinator.run(
+            industry_chain,
+            enterprise_chain,
+            internal_customer_value_score=(
+                float(internal_value) if isinstance(internal_value, (int, float)) else None
+            ),
+        )
+        industry_scoring = evaluation["industry_prosperity_agent"]
+        enterprise_segmentation = evaluation["enterprise_segmentation_agent"]
+        audit_materials["multi_agent_evaluation"] = {
+            "orchestration_version": evaluation["orchestration_version"],
+            "audit_result": evaluation["audit_agent"],
+        }
         completed_groups = set(structured_by_group)
         status = TaskStatus.COMPLETED if groups <= completed_groups else TaskStatus.PARTIAL
         if not all_evidence and not structured_by_group:
             status = TaskStatus.FAILED
-        summary, model_lineage = self._summary(task, claims, data_gaps)
+        summary, model_lineage = self._summary(
+            task,
+            claims,
+            data_gaps,
+            industry_chain,
+            enterprise_chain,
+        )
         package = ResearchPackage(
             task_id=task.task_id,
             request_id=task.request_id,
@@ -180,6 +220,7 @@ class ResearchWorkflow:
                 "model_api_style": self.settings.qwen_api_style,
                 "confidence_formula": "0.25A+0.20I+0.20C+0.15T+0.10D+0.10E-P",
                 "missing_values_are_not_zero": True,
+                "retrieval_cleaning_formula": "0.20C+0.20T+0.30A+0.30R",
             },
             change_summary={"status": "baseline", "changes": []},
             lineage={
@@ -189,6 +230,12 @@ class ResearchWorkflow:
                 "model": model_lineage,
                 "created_at": utc_now_iso(),
             },
+            industry_chain_assessment=industry_chain,
+            enterprise_chain_assessment=enterprise_chain,
+            audit_materials=audit_materials,
+            retrieval_report=retrieval_report,
+            industry_chain_scoring=industry_scoring,
+            enterprise_segmentation=enterprise_segmentation,
         )
         self.store.put(snapshot_key, task.task_id, task.subject, package.to_dict())
         return package
@@ -349,7 +396,12 @@ class ResearchWorkflow:
         ]
 
     def _summary(
-        self, task: ResearchTask, claims: list[Any], data_gaps: list[dict[str, Any]]
+        self,
+        task: ResearchTask,
+        claims: list[Any],
+        data_gaps: list[dict[str, Any]],
+        industry_chain: dict[str, Any] | None = None,
+        enterprise_chain: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         verified = [
             {
@@ -365,10 +417,38 @@ class ResearchWorkflow:
             for claim in claims
             if claim.confidence.score >= 60
         ]
+        chain_context: list[dict[str, Any]] = []
+        for scope, assessment in (
+            ("industry", industry_chain or {}),
+            ("enterprise", enterprise_chain or {}),
+        ):
+            for metrics in assessment.get("dimensions", {}).values():
+                for metric in metrics:
+                    if not metric.get("score_eligible"):
+                        continue
+                    chain_context.append(
+                        {
+                            "scope": scope,
+                            "metric_id": metric.get("metric_id"),
+                            "label": metric.get("label"),
+                            "value": metric.get("value"),
+                            "unit": metric.get("unit"),
+                            "period": metric.get("period"),
+                            "evidence_ids": metric.get("evidence_ids", []),
+                            "audit_status": metric.get("audit_status"),
+                            "formula": metric.get("formula"),
+                        }
+                    )
+        chain_readiness = {
+            "industry": (industry_chain or {}).get("readiness", {}),
+            "enterprise": (enterprise_chain or {}).get("readiness", {}),
+        }
         if not self.qwen.enabled:
             summary = (
                 f"{task.subject}：获得 {len(claims)} 条可追溯声明，其中 "
-                f"{len(verified)} 条达到中等及以上可信度；存在 {len(data_gaps)} 项数据缺口。"
+                f"{len(verified)} 条达到中等及以上可信度；"
+                f"有 {len(chain_context)} 项链上指标通过审计门槛；"
+                f"存在 {len(data_gaps)} 项数据缺口。"
             )
             return summary, {
                 "used": False,
@@ -378,9 +458,13 @@ class ResearchWorkflow:
             "你是银行对公研究子Agent的报告生成器。只能使用给定声明，不得新增事实。"
             "政策措施必须区分鼓励、支持、拟实施与强制要求，不得把政策方向写成企业已获得补贴。"
             "单一官方来源只能表述为该文件载明，不得声称已经多源验证。"
+            "只能解释score_eligible=true后提供的链上指标，不得补齐缺失指标或自行生成评分。"
+            "若readiness不是ready，必须明确说明当前不具备正式评分条件。"
             "用一段中文概括研究结果，明确数据缺口；在相关句末引用claim_id。\n"
             f"主体：{task.subject}\n问题：{list(task.research_questions)}\n"
             f"已验证声明：{json.dumps(verified, ensure_ascii=False)}\n"
+            f"可用链上指标：{json.dumps(chain_context, ensure_ascii=False)}\n"
+            f"评分准备度：{json.dumps(chain_readiness, ensure_ascii=False)}\n"
             f"数据缺口：{json.dumps(data_gaps, ensure_ascii=False)}"
         )
         try:

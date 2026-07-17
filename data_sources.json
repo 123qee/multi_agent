@@ -71,6 +71,26 @@
       "used_by_agent": ["research", "chain_evaluation", "risk_audit"],
       "tool": null,
       "notes": "提交服务器内置离线数据；检索第1优先（network_tier=0），先于内网与外网"
+    },
+    {
+      "id": "brave_search_api",
+      "name": "Brave Search API",
+      "url_or_channel": "https://api.search.brave.com/res/v1/web/search",
+      "type": "rest_api",
+      "realtime": true,
+      "used_by_agent": ["research"],
+      "tool": "research_agent.sources.search.SearchApiSource + tools.api_client.ApiClient",
+      "notes": "外网搜索发现层（需 BRAVE_SEARCH_API_KEY）；结果须经检索清洗与交叉验证后才入 claims"
+    },
+    {
+      "id": "tavily_search_api",
+      "name": "Tavily Search API",
+      "url_or_channel": "https://api.tavily.com/search",
+      "type": "rest_api",
+      "realtime": true,
+      "used_by_agent": ["research"],
+      "tool": "research_agent.sources.search.SearchApiSource + tools.api_client.ApiClient",
+      "notes": "外网搜索发现层（需 TAVILY_API_KEY）；结果须经检索清洗与交叉验证后才入 claims"
     }
   ],
   "routing_policy": {

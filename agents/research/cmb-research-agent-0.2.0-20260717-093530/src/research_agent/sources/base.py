@@ -47,6 +47,7 @@ class DataQuery:
     end_date: str | None = None
     fields: tuple[str, ...] = ()
     limit: int = 100
+    search_queries: tuple[dict[str, str], ...] = ()
 
 
 @dataclass

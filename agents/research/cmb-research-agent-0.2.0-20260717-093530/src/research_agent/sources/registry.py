@@ -17,6 +17,7 @@ from .local_server import LocalServerSource
 from .official import NbsOfficialSource, OfficialPolicySource, SmmOfficialSource
 from .python_libs import AkshareSource, EfinanceSource, TushareSource
 from .rest import ExperimentalVendorSource, ItickSource, OpenBBSource
+from .search import SearchApiSource
 
 
 def _is_intranet_host(url_or_host: str | None) -> bool:
@@ -259,6 +260,23 @@ def build_default_registry(settings: Settings, fixture_path: Path | None = None)
         ),
     ):
         registry.register(_with_tier(source, 2), rpm)
+
+    for source_id in ("brave_search", "tavily_search"):
+        source_cfg = cfg.get(source_id)
+        if source_cfg is None:
+            continue
+        registry.register(
+            _with_tier(
+                SearchApiSource(
+                    source_id,
+                    enabled=source_cfg.enabled,
+                    token=source_cfg.token,
+                    timeout_seconds=source_cfg.timeout_seconds,
+                ),
+                2,
+            ),
+            source_cfg.requests_per_minute,
+        )
 
     for source_id, display_name in (("xtick", "XTick"), ("quantdash", "QuantDash")):
         source_cfg = cfg[source_id]

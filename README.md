@@ -104,3 +104,5 @@ question
 - `RESEARCH_TIER_SHORT_CIRCUIT=1`：上一档已有结果时跳过后续档（默认 `0`，三档都查）
 
 其中 `realtime: true` 为实时动态数据源（如国家统计局实时 API、上海有色网价格接口）。
+
+行研内核（`cmb-research-agent`）已升级为 **v2-retrieval**：检索规划/清洗、Brave/Tavily 搜索发现、产业链指标审计与多 Agent 评分；仍保留本地 `/data` 优先与 `network_tier` 分层路由。

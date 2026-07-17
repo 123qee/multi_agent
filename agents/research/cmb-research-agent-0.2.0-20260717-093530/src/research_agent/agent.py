@@ -6,6 +6,7 @@ from typing import Any
 from .config import Settings
 from .schemas import ResearchPackage, ResearchTask
 from .workflow import ResearchWorkflow
+from .evaluation import ResearchQuestionAnsweringAgent
 
 
 class ResearchAgent:
@@ -13,6 +14,7 @@ class ResearchAgent:
 
     def __init__(self, workflow: ResearchWorkflow) -> None:
         self.workflow = workflow
+        self.qa_agent = ResearchQuestionAnsweringAgent()
 
     @classmethod
     def from_env(cls, *, fixture_path: str | Path | None = None) -> "ResearchAgent":
@@ -29,6 +31,12 @@ class ResearchAgent:
     def list_tools(self) -> list[dict[str, object]]:
         return self.workflow.registry.describe()
 
+    def answer(
+        self, package: ResearchPackage | dict[str, Any], question: str
+    ) -> dict[str, Any]:
+        payload = package.to_dict() if isinstance(package, ResearchPackage) else package
+        return self.qa_agent.answer(payload, question)
+
     def health(self) -> dict[str, Any]:
         return {
             "status": "ok",
@@ -43,4 +51,3 @@ def run_research(task: dict[str, Any], *, fixture_path: str | Path | None = None
     """One-call function for a parent agent that does not need to manage lifecycle."""
 
     return ResearchAgent.from_env(fixture_path=fixture_path).research_dict(task)
-

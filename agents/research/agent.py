@@ -126,6 +126,8 @@ class ResearchAgent:
             "SOURCE_NBS_ENABLED",
             "SOURCE_SMM_ENABLED",
             "SOURCE_POLICY_CRAWLER_ENABLED",
+            "SOURCE_BRAVE_SEARCH_ENABLED",
+            "SOURCE_TAVILY_SEARCH_ENABLED",
         )
 
         if self.offline:
@@ -184,6 +186,7 @@ class ResearchAgent:
                     "broker_report",
                     "market",
                     "patent",
+                    "news_sentiment",
                 ],
                 "time_budget_seconds": self.time_budget_seconds,
                 "document_budget": 50 if self.offline else 100,
@@ -226,6 +229,7 @@ class ResearchAgent:
                         "policy",
                         "broker_report",
                         "market",
+                        "news_sentiment",
                     ],
                     "time_budget_seconds": max(
                         30, self.time_budget_seconds // max(1, len(enterprises))
