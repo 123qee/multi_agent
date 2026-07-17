@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+from prompts.industry_playbook import (
+    banking_lens_for_dimension,
+    ensure_playbook,
+    playbook_brief_for_prompt,
+)
 from schemas.cleaning import CleanedFeaturePack
 from schemas.evaluation import (
     ChainEdge,
@@ -377,6 +382,12 @@ class ReportAdapter:
         cleaned: CleanedFeaturePack | None = None,
         artifacts_meta: dict[str, Any],
     ) -> dict[str, Any]:
+        # 任意产业链先解析一线速查（精修/缓存/LLM/启发式），供规则稿与成稿共用
+        playbook = ensure_playbook(
+            project.industry_chain,
+            list(project.sample_enterprises or []),
+            llm=self._llm if self.use_llm else None,
+        )
         rule_answer = self._answer_with_rules(
             question,
             project=project,
@@ -384,6 +395,7 @@ class ReportAdapter:
             risk=risk,
             evaluation=evaluation,
             cleaned=cleaned,
+            playbook=playbook,
         )
         if self.use_llm and self._llm is not None:
             try:
@@ -394,6 +406,7 @@ class ReportAdapter:
                     evaluation=evaluation,
                     cleaned=cleaned,
                     draft=rule_answer["answer"],
+                    playbook=playbook,
                 )
                 if llm_answer:
                     rule_answer["answer"] = llm_answer
@@ -404,6 +417,7 @@ class ReportAdapter:
             rule_answer["answer_source"] = "rules"
 
         rule_answer["artifacts_meta"] = artifacts_meta
+        rule_answer["playbook_source"] = playbook.source
         return rule_answer
 
     def _answer_with_rules(
@@ -415,7 +429,14 @@ class ReportAdapter:
         risk: RiskAuditOutput | None,
         evaluation: ChainEvaluationOutput | None,
         cleaned: CleanedFeaturePack | None = None,
+        playbook=None,
     ) -> dict[str, Any]:
+        from prompts.industry_playbook import IndustryPlaybook
+
+        pb: IndustryPlaybook = playbook or ensure_playbook(
+            project.industry_chain,
+            list(project.sample_enterprises or []),
+        )
         lines: list[str] = []
         lines.append(f"【问题】{question}")
         lines.append("")
@@ -491,24 +512,29 @@ class ReportAdapter:
                         f"  · {d.label}={d.raw_score}（权重 {d.weight:.4f}，"
                         f"加权 {d.weighted_score}，来源={src}）"
                     )
+            lines.append(
+                f"- 产业一线框架（来源={pb.source}）："
+                f"环节={' / '.join(pb.key_segments[:4])}；"
+                f"对公盯梢={pb.pm_watchpoints[0] if pb.pm_watchpoints else '—'}"
+            )
             gm = evaluation.industry_detail.graph_metrics or {}
             if gm:
                 lines.append(
-                    "- 图结构："
-                    f"节点 {gm.get('node_count', '—')}，"
-                    f"边 {gm.get('edge_count', '—')}，"
-                    f"弱连通={gm.get('is_weakly_connected', '—')}，"
-                    f"交易权重合计={gm.get('total_transaction_weight', '—')}，"
-                    f"平均聚类系数={gm.get('avg_clustering', '—')}"
+                    "- 建模内部特征（勿作为对外主叙事）："
+                    f"样本企业数 {gm.get('node_count', '—')}，"
+                    f"链上关系数 {gm.get('edge_count', '—')}，"
+                    f"交易权重合计={gm.get('total_transaction_weight', '—')}"
                 )
             if evaluation.warnings:
                 lines.append("- 建模容错提示：")
                 for w in evaluation.warnings[:8]:
                     lines.append(f"  · {w}")
-            lines.append("- 得分形成机制（供深度解读，避免空泛结论）：")
+            lines.append(
+                "- 得分一线解读提示（金融/产业机制，供深化，禁止改写成图论科普）："
+            )
             lines.extend(
                 self._dimension_mechanism_bullets(
-                    project.industry_chain, evaluation
+                    project.industry_chain, evaluation, playbook=pb
                 )
             )
             if evaluation.corporate_layers:
@@ -525,29 +551,25 @@ class ReportAdapter:
                             f"  · [{c.layer.value}] {c.name} "
                             f"综合分={c.total_score}；营销标签：{tags}"
                         )
-                    pr = getattr(c, "pagerank", None)
-                    deg = getattr(c, "degree_centrality", None)
-                    if pr is not None or deg is not None:
-                        lines.append(
-                            f"    图指标：PageRank={pr if pr is not None else '—'}，"
-                            f"度中心性={deg if deg is not None else '—'}"
-                        )
+                    role = pb.enterprise_roles.get(c.name)
+                    if role:
+                        lines.append(f"    产业角色提示：{role}")
             report = evaluation.analysis_report
             if report is not None:
-                lines.append("【AnalysisReport / 金融因果产品输出】")
+                lines.append("【对公因果告警与客户清单】")
                 if report.system_alerts:
-                    lines.append("- System_Alerts：")
+                    lines.append("- 经营/授信告警：")
                     for a in report.system_alerts:
                         lines.append(f"  · {a}")
                 if report.top_risk_nodes:
-                    lines.append("- Top_Risk_Nodes（断链风险前3）：")
+                    lines.append("- 供应韧性需重点盯梢的客户：")
                     for n in report.top_risk_nodes:
                         lines.append(
                             f"  · {n.get('name')}（分={n.get('score')}）："
                             f"{n.get('reason', '')}"
                         )
                 if report.high_value_targets:
-                    lines.append("- High_Value_Targets（优先营销）：")
+                    lines.append("- 优先营销/链式获客对象：")
                     for n in report.high_value_targets[:5]:
                         lines.append(
                             f"  · [{n.get('layer')}] {n.get('name')} "
@@ -571,7 +593,8 @@ class ReportAdapter:
             )
             lines.append(
                 f"1. {tone}（景气度 {score}；其中 {inferred_n} 个维度为推断分，"
-                "解读时需区分观测证据与图结构兜底）。"
+                "解读时需区分「有报表/订单/政策等观测证据」与「缺数兜底」，"
+                "对外不要展开内部建模算法）。"
             )
         if risk is not None:
             lines.append(
@@ -600,8 +623,9 @@ class ReportAdapter:
                 )
             )
         lines.append(
-            "4. 解读要求：每个关键分数必须落到「观测指标/图指标 → 产业机制 → "
-            "经营连续性含义」，禁止只写「风险高/景气好」等空泛判断。"
+            "4. 解读要求：每个关键分数落到「经营/金融观测（毛利、账期、库存、订单、"
+            "供应商集中度、政策）→ 该产业链机制 → 对公授信/营销含义」；"
+            "禁止图论科普（连通性、PageRank、聚类系数等），禁止空泛「风险高/景气好」。"
         )
         lines.append("5. 详细结构化结果见同目录 JSON 产物。")
         return {
@@ -615,53 +639,34 @@ class ReportAdapter:
         self,
         industry_chain: str,
         evaluation: ChainEvaluationOutput,
+        *,
+        playbook=None,
     ) -> list[str]:
-        """为规则草稿补充「分数→机制」提示，供 LLM 深化，避免空泛措辞。"""
+        """为规则草稿补充「分数→金融/产业机制」提示，避免图论空泛措辞。"""
         chain = industry_chain or "该"
         dim_map = {
             d.dimension: d for d in evaluation.industry_detail.dimensions
         }
-        gm = evaluation.industry_detail.graph_metrics or {}
-        nodes = gm.get("node_count")
-        edges = gm.get("edge_count")
         bullets: list[str] = []
 
         def _score(key: str) -> str:
             d = dim_map.get(key)
-            return str(d.raw_score) if d is not None else "—"
+            if d is None:
+                return "—"
+            tag = "推断" if getattr(d, "inferred", False) else "观测"
+            return f"{d.raw_score}（{tag}）"
 
-        bullets.append(
-            f"  · 断链风险={_score('break_chain_risk')}："
-            f"在{chain}产业链中应解读为「关键节点供应高度依赖 + 替代弹性极低」"
-            f"（如设备工艺认证绑定、车规/先进制程认证周期），"
-            f"而非抽象「容易断链」；当前图规模节点={nodes}、边={edges}，"
-            "稀疏图会放大单点失效半径。"
-        )
-        bullets.append(
-            f"  · 供需匹配={_score('supply_demand_match')}："
-            "应对照产能利用率、在手订单/book-to-bill、制程分化；"
-            "缺观测时的中性分表示「不可知」，不等于供需已平衡。"
-        )
-        bullets.append(
-            f"  · 价值分配={_score('value_distribution')}："
-            "应对照各环节毛利与结算账期结构；"
-            "边极少时均匀度指标易虚高，满分需降权阅读。"
-        )
-        bullets.append(
-            f"  · 传导效率={_score('transmission_efficiency')}："
-            "应对照交期/价格/库存沿上下游的传递时滞；"
-            "两点一线的路径满分多为拓扑伪影。"
-        )
-        bullets.append(
-            f"  · 企业协同度={_score('enterprise_synergy')}："
-            "应对照 PageRank/中心度是否过度堆积在单一节点，"
-            "反映议价与扩产闸门落在谁手里。"
-        )
-        bullets.append(
-            f"  · 外部环境={_score('external_environment')}："
-            "应对照出口管制、产业政策与终端需求脉冲的净效应；"
-            "缺政策情绪时的默认分不是「外部环境已验证中性」。"
-        )
+        dim_labels = {
+            "break_chain_risk": "断链风险（供应韧性/授信敞口）",
+            "supply_demand_match": "供需匹配（周转/稼动）",
+            "value_distribution": "价值分配（定价权/利润留存）",
+            "transmission_efficiency": "传导效率（账期/现金流）",
+            "enterprise_synergy": "企业协同度（链上枢纽/获客入口）",
+            "external_environment": "外部环境（政策/贸易/终端）",
+        }
+        for key, label in dim_labels.items():
+            lens = banking_lens_for_dimension(key, chain, playbook=playbook)
+            bullets.append(f"  · {label}={_score(key)}：{lens}")
         return bullets
 
     def _answer_with_llm(
@@ -673,11 +678,24 @@ class ReportAdapter:
         evaluation: ChainEvaluationOutput | None,
         cleaned: CleanedFeaturePack | None = None,
         draft: str,
+        playbook=None,
     ) -> str:
         assert self._llm is not None
+        pb = playbook or ensure_playbook(
+            project.industry_chain,
+            list(project.sample_enterprises or []),
+            llm=self._llm,
+        )
+        playbook_text = playbook_brief_for_prompt(
+            project.industry_chain,
+            list(project.sample_enterprises or []),
+            playbook=pb,
+        )
         context: dict[str, Any] = {
             "industry_chain": project.industry_chain,
             "enterprises": project.sample_enterprises,
+            "industry_playbook": playbook_text,
+            "playbook_source": pb.source,
             "cleaned_summary": cleaned.summary if cleaned else None,
             "cleaned_dimension_hints": [
                 {
@@ -721,14 +739,14 @@ class ReportAdapter:
                     "weight": d.weight,
                     "weighted_score": d.weighted_score,
                     "inferred": getattr(d, "inferred", False),
+                    "banking_lens": banking_lens_for_dimension(
+                        d.dimension, project.industry_chain, playbook=pb
+                    ),
                 }
                 for d in (
                     evaluation.industry_detail.dimensions if evaluation else []
                 )
             ],
-            "graph_metrics": (
-                evaluation.industry_detail.graph_metrics if evaluation else None
-            ),
             "warnings": evaluation.warnings if evaluation else [],
             "analysis_report": (
                 evaluation.analysis_report.model_dump(mode="json")
@@ -743,8 +761,7 @@ class ReportAdapter:
                     "scored": c.scored,
                     "notes": c.notes,
                     "tags": c.marketing_tags,
-                    "pagerank": getattr(c, "pagerank", None),
-                    "degree_centrality": getattr(c, "degree_centrality", None),
+                    "role_hint": pb.enterprise_roles.get(c.name),
                 }
                 for c in (evaluation.corporate_layers if evaluation else [])
             ],
@@ -754,32 +771,44 @@ class ReportAdapter:
                 {
                     "role": "system",
                     "content": (
-                        "你是产业链景气度与企业价值评价助手。基于结构化结果回答用户问题。\n"
+                        "你是招商银行对公产品经理视角的产业链景气与客户价值分析助手。"
+                        "读者是分行/总行对公产品、客户经理与风险同事，不是量化研究员。\n"
                         "写作硬性要求：\n"
-                        "1) 中文；先给总分与分层结论，再逐维解释「为什么是这个分」。\n"
-                        "2) 禁止空泛措辞：不要只写「断链风险高/景气尚可」。必须写成具体机制，"
-                        "例如：卡脖子体现为供应高度依赖与极低替代弹性；"
-                        "以车规级MCU为例——认证周期长且与电气架构绑定，短期无法换商；"
-                        "当监测到单一海外供应商占比极高且交付账期异常缩短时，"
-                        "即便报表稳健也应触发授信降级预警。请用当前产业链的同类具象逻辑。\n"
-                        "3) 每个分数都要挂钩：观测/图指标（利用率、HHI、PageRank、边数、DSO等）"
-                        "→ 产业机制 → 对经营连续性/授信的含义。\n"
-                        "4) 明确区分 inferred=true（推断/兜底）与观测分；小样本导致的满分要提示降权。\n"
-                        "5) 不要编造未提供的财务数字；可用产业链常识解释机制，但不得伪造成已检索事实。\n"
-                        "6) 若企业 scored=false 或 layer=数据不足：必须写「数据不足，无法评分」，"
-                        "禁止说成 0 分、边缘层或经营很差。\n"
-                        "7) 若有 AnalysisReport：必须转述 System_Alerts / Top_Risk_Nodes / "
-                        "High_Value_Targets，并点明触发的金融因果（账期紧缩、利润截留、"
-                        "供需失衡、断链网关）。\n"
-                        "8) 可较长、分节；不要输出 JSON。"
+                        "1) 中文；先给总分与分层结论，再逐维解释「为什么是这个分」及对公含义。\n"
+                        "2) 叙事主轴必须是金融与产业一线语言："
+                        "毛利与定价权、应收/应付账期、库存与稼动、大客户集中度、"
+                        "供应商可替代性、政策与贸易冲击、链式获客与产品匹配"
+                        "（结算、现金管理、供应链金融、商票/保理、经营贷敞口）。\n"
+                        "3) 每个分数挂钩：「经营/金融观测 → 该产业链具体机制 → "
+                        "授信/贷后/营销动作」。"
+                        "必须紧扣用户给出的产业一线速查（环节、盯梢点），"
+                        "用该产业真实惯例展开，不要套用其他产业的例子硬套。\n"
+                        "4) 严禁对外科普图论或复杂数学："
+                        "不要写图连通性、弱连通、PageRank、聚类系数、HHI公式、"
+                        "节点数/边数拓扑伪影等。"
+                        "若分数来自缺数推断，用「样本关系过少/缺报表与订单证据，"
+                        "分数仅供参考、不宜直接用于授信」表述即可。\n"
+                        "5) 明确区分 inferred=true（推断/兜底）与观测分；"
+                        "小样本导致的虚高分要提示降权。\n"
+                        "6) 不要编造未提供的财务数字；可用产业常识解释机制，"
+                        "但不得伪造成已检索事实。企业角色提示仅为弱先验。\n"
+                        "7) 若企业 scored=false 或 layer=数据不足：必须写"
+                        "「数据不足，无法评分」，禁止说成 0 分、边缘层或经营很差。\n"
+                        "8) 若有 AnalysisReport：用对公话术转述告警、断链风险客户、"
+                        "优先营销对象（账期紧缩、利润截留、供需失衡、供应网关），"
+                        "不要保留 System_Alerts 等英文字段名堆砌。\n"
+                        "9) 结尾给出可执行建议：补哪些经营证据、对哪类客户推什么产品/如何控额。\n"
+                        "10) 可较长、分节；不要输出 JSON。"
                     ),
                 },
                 {
                     "role": "user",
                     "content": (
                         f"用户问题：{question}\n\n"
+                        f"{playbook_text}\n\n"
                         f"结构化上下文：{json.dumps(context, ensure_ascii=False)}\n\n"
-                        f"规则草稿（含机制提示，请在此基础上深化，不要只复述罗列）：\n{draft}\n\n"
+                        f"规则草稿（含一线机制提示，请深化为对公可读报告，"
+                        f"不要复述算法细节）：\n{draft}\n\n"
                         "请给出最终回答。"
                     ),
                 },

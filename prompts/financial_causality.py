@@ -41,10 +41,13 @@ class CausalityRule:
 QUANTITATIVE_METRICS: dict[str, MetricDefinition] = {
     "weighted_pagerank": MetricDefinition(
         key="weighted_pagerank",
-        name="加权节点中心度 (Weighted PR)",
+        name="链上资金枢纽度（内部特征）",
         dimension="chain_position",
         formula="networkx.pagerank(G, weight='amount')",
-        business_logic="衡量企业对资金流的支配地位。",
+        business_logic=(
+            "对公解读：该客户是否掌握订单分配或结算闸门，"
+            "适合作为1+N链式获客入口；对外报告勿写算法名。"
+        ),
         source_hints=("交易流水", "供应链披露", "招投标金额"),
     ),
     "dso_dpo_days": MetricDefinition(
@@ -52,7 +55,10 @@ QUANTITATIVE_METRICS: dict[str, MetricDefinition] = {
         name="结算账期周转天数 (DSO/DPO)",
         dimension="transmission_efficiency",
         formula="平均应收账款 / 日均销售额（及应付侧对称）",
-        business_logic="衡量企业在链上的话语权（账期越长，话语权越强）。",
+        business_logic=(
+            "对公解读：账期越长通常话语权越强；下游普遍拉长账期时，"
+            "应收融资与敞口压降优先于单纯扩贷。"
+        ),
         source_hints=("年报应收账款", "结算流水", "ERP 账期"),
     ),
     "margin_dispersion": MetricDefinition(
@@ -60,7 +66,9 @@ QUANTITATIVE_METRICS: dict[str, MetricDefinition] = {
         name="营业利润率离散度",
         dimension="value_distribution",
         formula="std(利润率_上游, 利润率_中游, 利润率_下游)",
-        business_logic="衡量产业链利润是否被某环节“截留”。",
+        business_logic=(
+            "对公解读：利润被哪一环截留，就把结算与链式融资重点放在该环节链主。"
+        ),
         source_hints=("毛利率/净利率", "分环节成本", "研报估值"),
     ),
     "production_sales_ratio": MetricDefinition(
@@ -68,15 +76,21 @@ QUANTITATIVE_METRICS: dict[str, MetricDefinition] = {
         name="产销比指数",
         dimension="supply_demand_match",
         formula="出库订单量 / 产能储备",
-        business_logic="超过 100% 为需求过剩，低于 80% 为去库存压力。",
+        business_logic=(
+            "对公解读：>100% 偏需求旺盛可积极经营；"
+            "<80% 叠加库存周转下降，标记高经营风险并审慎扩额。"
+        ),
         source_hints=("产能利用率", "在手订单", "库存周转"),
     ),
     "substitution_index": MetricDefinition(
         key="substitution_index",
-        name="替代性系数 (Substitution Index)",
+        name="供应可替代性（越低越危险）",
         dimension="break_chain_risk",
         formula="1 / (供应商数量 * 供应独特性)",
-        business_logic="独特性高且供应商少，则断链风险极高。",
+        business_logic=(
+            "对公解读：独特性高且供应商少 = 断供后停产停贷风险高，"
+            "需压力测试回款并考虑供应链金融对冲。"
+        ),
         source_hints=("供应商数量", "技术壁垒", "认证绑定"),
     ),
     "demand_deposit_retention": MetricDefinition(
@@ -84,7 +98,7 @@ QUANTITATIVE_METRICS: dict[str, MetricDefinition] = {
         name="活期存款沉淀率",
         dimension="fund_pool_value",
         formula="日均活期余额 / 日均结算流出总额",
-        business_logic="衡量该企业对招行资金池的贡献价值。",
+        business_logic="对公解读：衡量该户对招行结算与资金沉淀的贡献，优先做现金管理综合经营。",
         source_hints=("行内流水", "结算账户余额", "日均流出"),
     ),
 }

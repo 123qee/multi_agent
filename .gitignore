@@ -12,6 +12,7 @@ output/
 .data/
 .data-*/
 *.db
+.cache/
 
 *.zip
 

@@ -956,7 +956,7 @@ class ChainEvaluationAgent:
             d.dimension: d.raw_score for d in industry_detail.dimensions
         }
 
-        # Top_Risk_Nodes：高 PageRank + 低连接冗余 → 卡脖子/唯一网关
+        # Top_Risk_Nodes：枢纽地位高 + 替代连接少 → 供应/结算断点（对外用金融话术）
         risk_candidates: list[dict[str, Any]] = []
         for name, metrics in centrality.items():
             pr = float(metrics.get("pagerank", 0.0))
@@ -969,9 +969,10 @@ class ChainEvaluationAgent:
                     "pagerank": round(pr, 6),
                     "degree_centrality": round(deg, 4),
                     "reason": (
-                        "资金流支配地位高且连接冗余不足，疑似卡脖子/唯一支付网关节点"
+                        "订单/结算枢纽特征明显且可替代路径不足，"
+                        "一旦供应或回款中断，相连企业违约传染风险高，建议纳入断链预案"
                         if pr > 0 and deg < 0.4
-                        else "链上关键节点，需关注供应/结算替代弹性"
+                        else "链上关键经营节点，需关注大客户/核心供应商集中度与账期弹性"
                     ),
                 }
             )
