@@ -12,6 +12,17 @@ def env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def default_research_data_dir() -> Path:
+    """行研运行时落盘目录：放在 output/，避免提交规范禁止的 .data / .cache。
+
+    注意：这与赛题服务器只读数据源 /data（RESEARCH_LOCAL_DATA_DIR）不是同一路径。
+    """
+    raw = (os.getenv("RESEARCH_AGENT_DATA_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path("output") / "research_store"
+
+
 @dataclass(frozen=True)
 class SourceSettings:
     enabled: bool
@@ -26,7 +37,7 @@ class SourceSettings:
 
 @dataclass(frozen=True)
 class Settings:
-    data_dir: Path = Path(os.getenv("RESEARCH_AGENT_DATA_DIR", ".data"))
+    data_dir: Path = field(default_factory=default_research_data_dir)
     cache_ttl_seconds: int = int(os.getenv("RESEARCH_AGENT_CACHE_TTL", "86400"))
     api_token: str | None = os.getenv("RESEARCH_AGENT_API_TOKEN")
     model_name: str = os.getenv("QWEN_MODEL", "qwen3.7-plus")
@@ -142,7 +153,7 @@ class Settings:
             ),
         }
         return cls(
-            data_dir=Path(os.getenv("RESEARCH_AGENT_DATA_DIR", ".data")),
+            data_dir=default_research_data_dir(),
             cache_ttl_seconds=int(os.getenv("RESEARCH_AGENT_CACHE_TTL", "86400")),
             api_token=os.getenv("RESEARCH_AGENT_API_TOKEN"),
             model_name=os.getenv("QWEN_MODEL", "qwen3.7-plus"),

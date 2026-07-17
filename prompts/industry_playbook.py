@@ -6,6 +6,7 @@
 3. LLM 动态生成（有模型时为新链写专属镜头）
 4. 启发式脚手架（无模型也能落到对公叙事，永不空）
 
+磁盘缓存目录：output/industry_playbooks/（与运行产物同级，避免 .cache/.data）
 对外叙事用金融/产业语言；图结构等仅作内部建模特征。
 """
 
@@ -68,7 +69,10 @@ DIMENSION_BANKING_LENS: dict[str, str] = {
 }
 
 _DIM_KEYS = tuple(DIMENSION_BANKING_LENS.keys())
-_CACHE_DIR = Path(__file__).resolve().parents[1] / ".cache" / "industry_playbooks"
+# 运行时缓存：放在 output/（赛题允许的运行产物目录），禁止使用 .cache / .data
+_CACHE_DIR = (
+    Path(__file__).resolve().parents[1] / "output" / "industry_playbooks"
+)
 _MEMORY_CACHE: dict[str, IndustryPlaybook] = {}
 
 
