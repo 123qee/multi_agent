@@ -41,35 +41,35 @@ _INDUSTRY_LABELS: dict[str, str] = {
     "external_environment": "外部环境",
 }
 
-# 分层 → 营销策略标签
+# 分层 → 对公产品动作标签（对外报告用语，非算法标签）
 _LAYER_MARKETING_TAGS: dict[CorporateLayer, list[str]] = {
     CorporateLayer.CORE: [
-        "战略共建",
-        "联合品牌",
-        "优先资源倾斜",
-        "深度定制方案",
+        "结算归集",
+        "供应链金融总对总",
+        "上下游批量获客",
+        "现金管理综合经营",
     ],
     CorporateLayer.BACKBONE: [
         "重点培育",
+        "应收融资/商票贴现",
         "场景共建",
-        "阶梯激励",
-        "生态对接",
+        "结算沉淀提升",
     ],
     CorporateLayer.BASIC: [
         "标准产品包",
-        "能力提升辅导",
-        "区域渗透",
-        "试点合作",
+        "经营周转支持",
+        "账户与现金管理",
+        "条件成熟再升级链式合作",
     ],
     CorporateLayer.EDGE: [
         "观察培育",
         "低成本触达",
-        "信息同步",
+        "回款改善后再扩额",
         "条件准入",
     ],
     CorporateLayer.INSUFFICIENT: [
         "待补证后再评估",
-        "勿按低分解读",
+        "勿按低分层解读",
     ],
 }
 
@@ -1055,16 +1055,23 @@ class ChainEvaluationAgent:
         counts = {layer: 0 for layer in CorporateLayer}
         for item in layers:
             counts[item.layer] += 1
+        _ = warnings  # 容错仅留 JSON 底稿，不进对外摘要
         layer_txt = "、".join(f"{k.value}{v}家" for k, v in counts.items() if v)
-        warn_txt = f"；容错提示 {len(warnings)} 条" if warnings else ""
         alert_txt = ""
         if analysis_report and analysis_report.system_alerts:
-            alert_txt = f"；告警：{analysis_report.system_alerts[0]}"
+            alert_txt = f"；经营提示：{analysis_report.system_alerts[0]}"
         return (
-            f"「{chain_name}」产业链景气度得分 {industry_score:.2f}/100；"
+            f"「{chain_name}」产业链景气偏"
+            + (
+                "强"
+                if industry_score >= 75
+                else "稳"
+                if industry_score >= 55
+                else "弱"
+            )
+            + f"（综合 {industry_score:.0f} 分）；"
             f"企业分层 {len(layers)} 家"
             + (f"（{layer_txt}）" if layer_txt else "")
-            + warn_txt
             + alert_txt
             + "。"
         )
