@@ -184,18 +184,45 @@ def map_packages_to_evidence(
                     )
                 )
 
-    # 保证样本企业至少出现在 enterprises
+    # 保证样本企业至少出现在 enterprises；未检索到的标明数据不足，禁止伪装成已评估
+    researched_subjects = {
+        str((p.get("subject_identity") or {}).get("subject") or "")
+        for p in raw_packages
+        if isinstance(p, dict)
+    }
+    missing_research: list[str] = []
     for name in project.sample_enterprises:
         if name not in seen_ent:
             seen_ent.add(name)
+            missing_research.append(name)
             enterprises.append(
                 EnterpriseInChain(
                     name=name,
                     industry_chains=[project.industry_chain],
                     chain_segments=["关键环节"],
                     role="样本",
+                    notes="数据不足：行研未返回该企业的独立检索包或可追溯声明，不可据此打分。",
                 )
             )
+        elif name not in researched_subjects:
+            missing_research.append(name)
+
+    # 检索失败/空包的企业也记入缺口名单
+    for pkg in raw_packages:
+        if not isinstance(pkg, dict):
+            continue
+        identity = pkg.get("subject_identity") or {}
+        subject = str(identity.get("subject") or "")
+        status = str(pkg.get("task_status") or "")
+        evidence_n = len(pkg.get("evidence") or [])
+        if (
+            subject
+            and subject != project.industry_chain
+            and (status in {"failed", "partial", "empty"} or evidence_n == 0)
+            and subject not in missing_research
+        ):
+            # 有包但无可用证据 → 同样视为数据不足
+            missing_research.append(subject)
 
     return EvidencePack(
         project_id=project.project_id,
@@ -210,6 +237,7 @@ def map_packages_to_evidence(
             "research_package_count": len(packages),
             "research_packages": raw_packages,
             "reputation_briefs": reputation[:10],
+            "insufficient_data_enterprises": sorted(set(missing_research)),
         },
     )
 

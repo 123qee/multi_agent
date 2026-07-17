@@ -53,6 +53,11 @@ class Settings:
         )
         sources = {
             "mock": SourceSettings(enabled=env_bool("SOURCE_MOCK_ENABLED", False)),
+            "local_server": SourceSettings(
+                enabled=env_bool("SOURCE_LOCAL_SERVER_ENABLED", True),
+                base_url=os.getenv("RESEARCH_LOCAL_DATA_DIR", "/data"),
+                requests_per_minute=int(os.getenv("LOCAL_SERVER_RPM", "120")),
+            ),
             "akshare": SourceSettings(
                 enabled=env_bool("SOURCE_AKSHARE_ENABLED", True),
                 requests_per_minute=int(os.getenv("AKSHARE_RPM", "6")),

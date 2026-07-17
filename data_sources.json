@@ -70,7 +70,11 @@
       "realtime": false,
       "used_by_agent": ["research", "chain_evaluation", "risk_audit"],
       "tool": null,
-      "notes": "提交服务器内置离线数据，优先于外网拉取"
+      "notes": "提交服务器内置离线数据；检索第1优先（network_tier=0），先于内网与外网"
     }
-  ]
+  ],
+  "routing_policy": {
+    "order": ["local_server_data", "intranet", "external"],
+    "description": "先查赛题机 /data，再查内网服务，最后查外网 API/爬虫；可由 RESEARCH_INTRANET / RESEARCH_EXTERNAL 分别开关"
+  }
 }

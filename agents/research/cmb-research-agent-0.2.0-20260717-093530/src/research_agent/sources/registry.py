@@ -1,19 +1,62 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlparse
 
 from research_agent.config import Settings
 from research_agent.schemas import Availability, SourceGrade
 
 from .base import DataQuery, DataSource, SourceProfile, SourceResult
 from .mock import MockSource
+from .local_server import LocalServerSource
 from .official import NbsOfficialSource, OfficialPolicySource, SmmOfficialSource
 from .python_libs import AkshareSource, EfinanceSource, TushareSource
 from .rest import ExperimentalVendorSource, ItickSource, OpenBBSource
+
+
+def _is_intranet_host(url_or_host: str | None) -> bool:
+    """判断是否内网/实验室网段（含赛题机 8.161.*、回环与 RFC1918）。"""
+    if not url_or_host:
+        return False
+    raw = url_or_host.strip().lower()
+    host = urlparse(raw).hostname if "://" in raw else raw.split("/")[0].split(":")[0]
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return True
+    if host.startswith("8.161."):  # 赛题实验室网段
+        return True
+    if host.startswith("10."):
+        return True
+    if host.startswith("192.168."):
+        return True
+    if host.startswith("172."):
+        parts = host.split(".")
+        if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    extra = os.getenv("RESEARCH_INTRANET_HOSTS", "")
+    for item in extra.split(","):
+        item = item.strip().lower()
+        if item and (host == item or host.endswith("." + item) or item in host):
+            return True
+    return False
+
+
+def _with_tier(source: DataSource, tier: int) -> DataSource:
+    profile = source.profile
+    if getattr(profile, "network_tier", None) == tier:
+        return source
+    try:
+        source.profile = replace(profile, network_tier=tier)
+    except TypeError:
+        # 部分源把 profile 写在类属性上
+        object.__setattr__(source, "profile", replace(profile, network_tier=tier))
+    return source
 
 
 @dataclass
@@ -51,6 +94,7 @@ class SourceRegistry:
                     "health": source.health().value,
                     "experimental": profile.experimental,
                     "scraping_based": profile.scraping_based,
+                    "network_tier": int(getattr(profile, "network_tier", 2)),
                     "terms_note": profile.terms_note,
                 }
             )
@@ -67,7 +111,15 @@ class SourceRegistry:
             if source.health() not in {Availability.AVAILABLE, Availability.DEGRADED}:
                 continue
             selected.append(source)
-        return sorted(selected, key=lambda item: (-item.profile.routing_score, item.profile.source_id))
+        # 严格顺序：本地 /data(0) → 内网(1) → 外网(2)，同档再按 routing_score
+        return sorted(
+            selected,
+            key=lambda item: (
+                int(getattr(item.profile, "network_tier", 2)),
+                -item.profile.routing_score,
+                item.profile.source_id,
+            ),
+        )
 
     def execute(self, source: DataSource, query: DataQuery) -> SourceResult:
         source_id = source.profile.source_id
@@ -116,72 +168,101 @@ class SourceRegistry:
 def build_default_registry(settings: Settings, fixture_path: Path | None = None) -> SourceRegistry:
     registry = SourceRegistry()
     cfg = settings.sources
+
+    # tier0: 赛题本地 /data + mock
+    local_cfg = cfg["local_server"]
     registry.register(
-        MockSource(fixture_path, enabled=cfg["mock"].enabled or fixture_path is not None),
+        _with_tier(
+            LocalServerSource(
+                enabled=local_cfg.enabled,
+                data_dir=local_cfg.base_url,
+            ),
+            0,
+        ),
+        local_cfg.requests_per_minute,
+    )
+    registry.register(
+        _with_tier(
+            MockSource(
+                fixture_path,
+                enabled=cfg["mock"].enabled or fixture_path is not None,
+            ),
+            0,
+        ),
         cfg["mock"].requests_per_minute,
     )
-    registry.register(
-        TushareSource(cfg["tushare"].enabled, cfg["tushare"].token),
-        cfg["tushare"].requests_per_minute,
+
+    # tier1/2: OpenBB 等按 URL 判断内网或外网
+    openbb = OpenBBSource(
+        enabled=cfg["openbb"].enabled,
+        base_url=cfg["openbb"].base_url,
+        market_path=cfg["openbb"].market_path,
+        token=cfg["openbb"].token,
+        timeout_seconds=cfg["openbb"].timeout_seconds,
     )
     registry.register(
-        AkshareSource(cfg["akshare"].enabled, cfg["akshare"].allow_scraping),
-        cfg["akshare"].requests_per_minute,
-    )
-    registry.register(
-        EfinanceSource(cfg["efinance"].enabled, cfg["efinance"].allow_scraping),
-        cfg["efinance"].requests_per_minute,
-    )
-    registry.register(
-        OpenBBSource(
-            enabled=cfg["openbb"].enabled,
-            base_url=cfg["openbb"].base_url,
-            market_path=cfg["openbb"].market_path,
-            token=cfg["openbb"].token,
-            timeout_seconds=cfg["openbb"].timeout_seconds,
-        ),
+        _with_tier(openbb, 1 if _is_intranet_host(cfg["openbb"].base_url) else 2),
         cfg["openbb"].requests_per_minute,
     )
-    registry.register(
-        ItickSource(
-            enabled=cfg["itick"].enabled,
-            base_url=cfg["itick"].base_url,
-            market_path=cfg["itick"].market_path,
-            token=cfg["itick"].token,
-            timeout_seconds=cfg["itick"].timeout_seconds,
+
+    # tier2: 公网 API / 爬虫（默认外网）
+    for source, rpm in (
+        (
+            TushareSource(cfg["tushare"].enabled, cfg["tushare"].token),
+            cfg["tushare"].requests_per_minute,
         ),
-        cfg["itick"].requests_per_minute,
-    )
-    registry.register(
-        NbsOfficialSource(
-            enabled=cfg["nbs"].enabled,
-            base_url=cfg["nbs"].base_url,
-            api_path=cfg["nbs"].market_path,
-            timeout_seconds=cfg["nbs"].timeout_seconds,
+        (
+            AkshareSource(cfg["akshare"].enabled, cfg["akshare"].allow_scraping),
+            cfg["akshare"].requests_per_minute,
         ),
-        cfg["nbs"].requests_per_minute,
-    )
-    registry.register(
-        SmmOfficialSource(
-            enabled=cfg["smm"].enabled,
-            base_url=cfg["smm"].base_url,
-            api_path=cfg["smm"].market_path,
-            token=cfg["smm"].token,
-            timeout_seconds=cfg["smm"].timeout_seconds,
+        (
+            EfinanceSource(cfg["efinance"].enabled, cfg["efinance"].allow_scraping),
+            cfg["efinance"].requests_per_minute,
         ),
-        cfg["smm"].requests_per_minute,
-    )
-    registry.register(
-        OfficialPolicySource(
-            enabled=cfg["policy_crawler"].enabled,
-            approved=cfg["policy_crawler"].allow_scraping,
-            allowed_hosts=cfg["policy_crawler"].allowed_hosts,
-            timeout_seconds=cfg["policy_crawler"].timeout_seconds,
+        (
+            ItickSource(
+                enabled=cfg["itick"].enabled,
+                base_url=cfg["itick"].base_url,
+                market_path=cfg["itick"].market_path,
+                token=cfg["itick"].token,
+                timeout_seconds=cfg["itick"].timeout_seconds,
+            ),
+            cfg["itick"].requests_per_minute,
         ),
-        cfg["policy_crawler"].requests_per_minute,
-    )
+        (
+            NbsOfficialSource(
+                enabled=cfg["nbs"].enabled,
+                base_url=cfg["nbs"].base_url,
+                api_path=cfg["nbs"].market_path,
+                timeout_seconds=cfg["nbs"].timeout_seconds,
+            ),
+            cfg["nbs"].requests_per_minute,
+        ),
+        (
+            SmmOfficialSource(
+                enabled=cfg["smm"].enabled,
+                base_url=cfg["smm"].base_url,
+                api_path=cfg["smm"].market_path,
+                token=cfg["smm"].token,
+                timeout_seconds=cfg["smm"].timeout_seconds,
+            ),
+            cfg["smm"].requests_per_minute,
+        ),
+        (
+            OfficialPolicySource(
+                enabled=cfg["policy_crawler"].enabled,
+                approved=cfg["policy_crawler"].allow_scraping,
+                allowed_hosts=cfg["policy_crawler"].allowed_hosts,
+                timeout_seconds=cfg["policy_crawler"].timeout_seconds,
+            ),
+            cfg["policy_crawler"].requests_per_minute,
+        ),
+    ):
+        registry.register(_with_tier(source, 2), rpm)
+
     for source_id, display_name in (("xtick", "XTick"), ("quantdash", "QuantDash")):
         source_cfg = cfg[source_id]
+        tier = 1 if _is_intranet_host(source_cfg.base_url) else 2
         profile = SourceProfile(
             source_id=source_id,
             display_name=display_name,
@@ -195,6 +276,7 @@ def build_default_registry(settings: Settings, fixture_path: Path | None = None)
             experimental=True,
             supports_realtime=True,
             terms_note="官方能力、HTTPS端点、SLA与再分发授权需人工核验",
+            network_tier=tier,
         )
         registry.register(
             ExperimentalVendorSource(

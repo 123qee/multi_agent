@@ -81,9 +81,54 @@ def build_evaluation_inputs(
         # 若问题点名了企业，优先保留命中集合，否则用全量样例
         if project.sample_enterprises:
             wanted = set(project.sample_enterprises)
-            filtered = [e for e in corporate.enterprises if e.name in wanted]
-            if filtered:
-                corporate = corporate.model_copy(update={"enterprises": filtered})
+            by_name = {e.name: e for e in corporate.enterprises}
+            merged: list[CorporateMetrics] = []
+            insufficient = {
+                str(x)
+                for x in ((evidence.extras or {}).get("insufficient_data_enterprises") or [])
+                if str(x).strip()
+            }
+            for name in project.sample_enterprises:
+                if name in by_name:
+                    ent = by_name[name]
+                    extras = dict(ent.extras or {})
+                    if name in insufficient:
+                        extras["insufficient_data"] = True
+                    merged.append(ent.model_copy(update={"extras": extras}))
+                else:
+                    merged.append(
+                        CorporateMetrics(
+                            name=name,
+                            risk_weight=1.0,
+                            extras={"insufficient_data": True},
+                        )
+                    )
+            # 若本地样例一个都没命中，退回证据包企业壳
+            if any(e.name in by_name for e in merged):
+                corporate = corporate.model_copy(update={"enterprises": merged})
+            else:
+                corporate = CorporateData(
+                    project_id=project.project_id,
+                    industry_chain=chain,
+                    enterprises=[
+                        CorporateMetrics(
+                            enterprise_id=e.enterprise_id or e.name,
+                            name=e.name,
+                            extras={
+                                "insufficient_data": e.name in insufficient
+                                or "数据不足" in (e.notes or "")
+                            },
+                        )
+                        for e in (evidence.enterprises or [])
+                    ]
+                    or [
+                        CorporateMetrics(
+                            name=n,
+                            extras={"insufficient_data": True},
+                        )
+                        for n in project.sample_enterprises
+                    ],
+                )
     else:
         risk_weights: dict[str, float] = {}
         if risk is not None:
@@ -96,12 +141,24 @@ def build_evaluation_inputs(
                 risk_weights = {}
 
         ents: list[CorporateMetrics] = []
+        insufficient = {
+            str(x)
+            for x in ((evidence.extras or {}).get("insufficient_data_enterprises") or [])
+            if str(x).strip()
+        }
         for e in evidence.enterprises or []:
+            note = e.notes or ""
+            is_insufficient = (
+                e.name in insufficient
+                or "数据不足" in note
+                or "未返回" in note
+            )
             ents.append(
                 CorporateMetrics(
                     enterprise_id=e.enterprise_id or e.name,
                     name=e.name,
                     risk_weight=risk_weights.get(e.name, 1.0),
+                    extras={"insufficient_data": is_insufficient},
                 )
             )
         if not ents:
@@ -110,6 +167,7 @@ def build_evaluation_inputs(
                     CorporateMetrics(
                         name=n,
                         risk_weight=risk_weights.get(n, 1.0),
+                        extras={"insufficient_data": n in insufficient or True},
                     )
                 )
         corporate = CorporateData(
@@ -238,10 +296,16 @@ class ReportAdapter:
                 lines.append("- 企业分层：")
                 for c in evaluation.corporate_layers:
                     tags = "、".join(c.marketing_tags[:3])
-                    lines.append(
-                        f"  · [{c.layer.value}] {c.name} "
-                        f"综合分={c.total_score}；营销标签：{tags}"
-                    )
+                    if not c.scored or c.layer.value == "数据不足":
+                        lines.append(
+                            f"  · [数据不足] {c.name} 综合分=无法评分；"
+                            f"{c.notes or '行研未提供可打分证据，拒绝用 0 分代替。'}"
+                        )
+                    else:
+                        lines.append(
+                            f"  · [{c.layer.value}] {c.name} "
+                            f"综合分={c.total_score}；营销标签：{tags}"
+                        )
             lines.append("")
 
         lines.append("【回答要点】")
@@ -256,21 +320,31 @@ class ReportAdapter:
             lines.append(f"1. {tone}（景气度 {score}）。")
         if risk is not None:
             lines.append(
-                f"2. 风险侧整链分 {risk.chain_risk_score}，"
-                "建模已按风险权重对企业总分做降权处理。"
+                f"2. 风险侧整链分 {risk.chain_risk_score}；"
+                "对企业总分的降权仅适用于有证据的风险，缺数据企业不做 0 分处理。"
             )
         if evaluation and evaluation.corporate_layers:
             core = [c.name for c in evaluation.corporate_layers if c.layer.value == "核心"]
             backbone = [
                 c.name for c in evaluation.corporate_layers if c.layer.value == "骨干"
             ]
+            insufficient = [
+                c.name
+                for c in evaluation.corporate_layers
+                if (not c.scored) or c.layer.value == "数据不足"
+            ]
             lines.append(
                 "3. 分层结果："
                 + (f"核心 {('、'.join(core) if core else '无')}；")
-                + (f"骨干 {('、'.join(backbone) if backbone else '无')}。")
+                + (f"骨干 {('、'.join(backbone) if backbone else '无')}。"
+                   )
+                + (
+                    f" 数据不足暂未评分：{'、'.join(insufficient)}。"
+                    if insufficient
+                    else ""
+                )
             )
         lines.append("4. 详细结构化结果见同目录 JSON 产物。")
-
         return {
             "question": question,
             "answer": "\n".join(lines),
@@ -300,6 +374,8 @@ class ReportAdapter:
                     "name": c.name,
                     "score": c.total_score,
                     "layer": c.layer.value,
+                    "scored": c.scored,
+                    "notes": c.notes,
                     "tags": c.marketing_tags,
                 }
                 for c in (evaluation.corporate_layers if evaluation else [])
@@ -313,6 +389,8 @@ class ReportAdapter:
                         "你是产业链景气度与企业价值评价助手。"
                         "基于给定结构化结果回答用户问题，要求：中文、简洁、可执行；"
                         "不要编造未提供的数据；可引用规则草稿中的数字。"
+                        "若企业 scored=false 或 layer=数据不足：必须明确写「数据不足，无法评分」，"
+                        "禁止把缺失说成 0 分、边缘层或经营很差。"
                     ),
                 },
                 {

@@ -24,6 +24,7 @@ class CorporateLayer(str, Enum):
     BACKBONE = "骨干"  # 60–79
     BASIC = "基础"  # 40–59
     EDGE = "边缘"  # < 40
+    INSUFFICIENT = "数据不足"  # 证据不足，拒绝打分（非真实低分）
 
 
 # ---------------------------------------------------------------------------
@@ -262,9 +263,16 @@ class CorporateDimensionScores(BaseModel):
 class CorporateLayerResult(BaseModel):
     enterprise_id: str = ""
     name: str
-    total_score: float = Field(..., ge=0, le=100)
+    total_score: float | None = Field(
+        default=None,
+        description="综合分 0–100；数据不足时为 null，禁止用 0 伪装低分",
+    )
     layer: CorporateLayer
-    dimensions: CorporateDimensionScores
+    scored: bool = Field(
+        default=True,
+        description="False 表示证据不足未评分，不应解读为边缘/低分",
+    )
+    dimensions: CorporateDimensionScores | None = None
     pagerank: float | None = None
     degree_centrality: float | None = None
     marketing_tags: list[str] = Field(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import replace
 from datetime import date, timedelta
@@ -90,7 +91,26 @@ class ResearchWorkflow:
         all_evidence = []
         structured_by_group: dict[str, list[dict[str, Any]]] = {}
         source_runs: list[SourceRun] = []
-        for source in self.registry.select(query):
+        # 按 network_tier 顺序执行：本地 → 内网 → 外网
+        selected = self.registry.select(query)
+        short_circuit = os.getenv("RESEARCH_TIER_SHORT_CIRCUIT", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        current_tier: int | None = None
+        tier_got_signal = False
+        for source in selected:
+            tier = int(getattr(source.profile, "network_tier", 2))
+            if current_tier is None:
+                current_tier = tier
+            if tier != current_tier:
+                if short_circuit and tier_got_signal:
+                    break
+                current_tier = tier
+                tier_got_signal = False
+
             started = time.monotonic()
             result = self.registry.execute(source, query)
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -107,6 +127,8 @@ class ResearchWorkflow:
             all_evidence.extend(result.evidence)
             for group, payload in result.structured.items():
                 structured_by_group.setdefault(group, []).append(payload)
+            if result.evidence or result.structured:
+                tier_got_signal = True
 
         claims = claims_from_evidence(task.subject, task.as_of_date, all_evidence)
         policy_items = self._policies(structured_by_group)

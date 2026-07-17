@@ -144,12 +144,24 @@ class OrchestratorAgent:
                         project, evidence, risk
                     )
                     weights = None
-                    if risk is not None:
+                    if risk is not None or evidence is not None:
+                        model_in = (
+                            risk.to_model_inputs() if risk is not None else {}
+                        )
                         weights = {
                             "extras": {
-                                "risk_weight_by_name": risk.to_model_inputs().get(
+                                "risk_weight_by_name": model_in.get(
                                     "weight_by_target", {}
-                                )
+                                ),
+                                "risk_action_by_name": model_in.get(
+                                    "action_by_target", {}
+                                ),
+                                "insufficient_data_enterprises": list(
+                                    (evidence.extras or {}).get(
+                                        "insufficient_data_enterprises"
+                                    )
+                                    or []
+                                ),
                             }
                         }
                     evaluation = self.chain_eval.process(
@@ -278,7 +290,9 @@ class OrchestratorAgent:
                     "name": c.name,
                     "score": c.total_score,
                     "layer": c.layer.value,
+                    "scored": c.scored,
                     "marketing_tags": c.marketing_tags,
+                    "notes": c.notes,
                 }
                 for c in (evaluation.corporate_layers if evaluation else [])
             ],

@@ -64,6 +64,10 @@ _LAYER_MARKETING_TAGS: dict[CorporateLayer, list[str]] = {
         "信息同步",
         "条件准入",
     ],
+    CorporateLayer.INSUFFICIENT: [
+        "待补证后再评估",
+        "勿按低分解读",
+    ],
 }
 
 _DEFAULT_DIM_SCORE = 50.0
@@ -235,8 +239,57 @@ class ChainEvaluationAgent:
         max_pr = max(pr_values) if pr_values and max(pr_values) > 0 else 1.0
 
         results: list[CorporateLayerResult] = []
+        insufficient = {
+            str(x)
+            for x in (extras.get("insufficient_data_enterprises") or [])
+            if str(x).strip()
+        }
+        actions = extras.get("risk_action_by_name") or {}
+        if not isinstance(actions, dict):
+            actions = {}
+
         for ent in corporate.enterprises:
             node_c = centrality.get(ent.name, {})
+            has_metrics = self._has_observable_metrics(ent)
+            flagged_insufficient = (
+                ent.name in insufficient
+                or bool((ent.extras or {}).get("insufficient_data"))
+                or (
+                    not has_metrics
+                    and str(actions.get(ent.name, "")).lower()
+                    in {"exclude", "downgrade"}
+                )
+            )
+
+            # 无真实经营指标：实话实说，不打默认分、不用 0 分伪装边缘层
+            if not has_metrics or flagged_insufficient:
+                reason = (
+                    "数据不足：行研未提供可打分的经营/财务等可观测指标，拒绝给出分层分数，请补证后重评。"
+                    if not has_metrics
+                    else "数据不足：证据包标记该企业检索结果不可用，拒绝给出分层分数。"
+                )
+                results.append(
+                    CorporateLayerResult(
+                        enterprise_id=ent.enterprise_id or ent.name,
+                        name=ent.name,
+                        total_score=None,
+                        layer=CorporateLayer.INSUFFICIENT,
+                        scored=False,
+                        dimensions=None,
+                        pagerank=round(node_c["pagerank"], 6) if "pagerank" in node_c else None,
+                        degree_centrality=(
+                            round(node_c["degree_centrality"], 4)
+                            if "degree_centrality" in node_c
+                            else None
+                        ),
+                        marketing_tags=list(
+                            _LAYER_MARKETING_TAGS[CorporateLayer.INSUFFICIENT]
+                        ),
+                        notes=reason,
+                    )
+                )
+                continue
+
             perf = self._score_chain_performance(ent)
             position = self._score_chain_position(ent, node_c, max_pr=max_pr, graph=graph)
             strength = self._score_own_strength(ent, max_asset=max_asset)
@@ -247,10 +300,32 @@ class ChainEvaluationAgent:
                 + strength * wmap["own_strength"]
             )
 
-            # 风险降权：risk_weight < 1 时压缩总分
+            # 风险降权：仅对「有证据 + 有指标」的企业生效
             risk_w = ent.risk_weight
-            if "risk_weight_by_name" in extras and isinstance(extras["risk_weight_by_name"], dict):
+            if "risk_weight_by_name" in extras and isinstance(
+                extras["risk_weight_by_name"], dict
+            ):
                 risk_w = float(extras["risk_weight_by_name"].get(ent.name, risk_w))
+            if risk_w <= 0:
+                results.append(
+                    CorporateLayerResult(
+                        enterprise_id=ent.enterprise_id or ent.name,
+                        name=ent.name,
+                        total_score=None,
+                        layer=CorporateLayer.INSUFFICIENT,
+                        scored=False,
+                        dimensions=CorporateDimensionScores(
+                            chain_performance=round(perf, 2),
+                            chain_position=round(position, 2),
+                            own_strength=round(strength, 2),
+                        ),
+                        marketing_tags=list(
+                            _LAYER_MARKETING_TAGS[CorporateLayer.INSUFFICIENT]
+                        ),
+                        notes="风险侧建议剔除；本轮不输出伪装低分，请结合证据重评。",
+                    )
+                )
+                continue
             total = total * min(max(risk_w, 0.0), 1.5)
             total = min(100.0, max(0.0, total))
 
@@ -267,6 +342,7 @@ class ChainEvaluationAgent:
                     name=ent.name,
                     total_score=round(total, 2),
                     layer=layer,
+                    scored=True,
                     dimensions=CorporateDimensionScores(
                         chain_performance=round(perf, 2),
                         chain_position=round(position, 2),
@@ -283,9 +359,28 @@ class ChainEvaluationAgent:
                 )
             )
 
-        results.sort(key=lambda r: r.total_score, reverse=True)
+        results.sort(
+            key=lambda r: (r.scored, r.total_score if r.total_score is not None else -1.0),
+            reverse=True,
+        )
         return results
 
+    @staticmethod
+    def _has_observable_metrics(ent: CorporateMetrics) -> bool:
+        """是否具备可打分的真实经营/实力指标（默认值不算）。"""
+        fields = (
+            ent.revenue_growth,
+            ent.gross_margin,
+            ent.chain_revenue_share,
+            ent.order_fulfillment,
+            ent.rd_intensity,
+            ent.asset_scale,
+            ent.solvency,
+            ent.tech_barrier,
+            ent.supplier_count,
+            ent.customer_count,
+        )
+        return any(v is not None for v in fields)
     # ------------------------------------------------------------------
     # 图构建与中心度（networkx + 交易额权重）
     # ------------------------------------------------------------------

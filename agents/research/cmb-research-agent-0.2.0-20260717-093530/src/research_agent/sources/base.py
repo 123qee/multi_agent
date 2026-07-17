@@ -21,6 +21,8 @@ class SourceProfile:
     experimental: bool = False
     supports_realtime: bool = False
     terms_note: str = ""
+    # 0=赛题本地/data  1=内网  2=外网；检索严格按此顺序
+    network_tier: int = 2
 
     @property
     def routing_score(self) -> float:
@@ -30,6 +32,8 @@ class SourceProfile:
             + self.completeness * 0.20
             - (15 if self.scraping_based else 0)
             - (20 if self.experimental else 0)
+            # 同档内再微调；跨档顺序由 network_tier 决定
+            - (self.network_tier * 0.01)
         )
 
 

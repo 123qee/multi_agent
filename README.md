@@ -90,4 +90,17 @@ question
 
 ## 数据源
 
-见根目录 [`data_sources.json`](data_sources.json)。其中 `realtime: true` 为实时动态数据源（如国家统计局实时 API、上海有色网价格接口）。
+见根目录 [`data_sources.json`](data_sources.json)。
+
+检索优先级（内网、外网都可开启，但严格按序）：
+
+1. **赛题服务器本地 `/data`**（`network_tier=0`，`local_server`）
+2. **内网**（`network_tier=1`：如 OpenBB `127.0.0.1`、`8.161.*` 等）
+3. **外网**（`network_tier=2`：统计局/SMM/AKShare/政策爬虫等）
+
+开关：
+
+- `RESEARCH_INTRANET=1` / `RESEARCH_EXTERNAL=1`：分别启用内网、外网
+- `RESEARCH_TIER_SHORT_CIRCUIT=1`：上一档已有结果时跳过后续档（默认 `0`，三档都查）
+
+其中 `realtime: true` 为实时动态数据源（如国家统计局实时 API、上海有色网价格接口）。

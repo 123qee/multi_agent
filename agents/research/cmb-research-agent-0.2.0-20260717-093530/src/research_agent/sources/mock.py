@@ -33,6 +33,7 @@ class MockSource(DataSource):
         requires_account=False,
         scraping_based=False,
         terms_note="仅用于离线测试与回放",
+        network_tier=0,
     )
 
     def __init__(self, fixture_path: Path | None = None, enabled: bool = True) -> None:

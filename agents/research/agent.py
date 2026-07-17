@@ -101,21 +101,46 @@ class ResearchAgent:
 
     def _run_research(self, project: ProjectInput) -> list[Any]:
         _ensure_qwen_env()
+        # 三级检索：本地 /data → 内网 → 外网（均可开，顺序由 network_tier 保证）
+        os.environ.setdefault("SOURCE_LOCAL_SERVER_ENABLED", "true")
+
+        def _flag(name: str, default: bool) -> bool:
+            raw = os.getenv(name)
+            if raw is None:
+                return default
+            return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+        allow_intranet = _flag("RESEARCH_INTRANET", True)
+        allow_external = _flag("RESEARCH_EXTERNAL", True)
+
+        intranet_keys = (
+            "SOURCE_OPENBB_ENABLED",  # 默认 127.0.0.1，属内网
+        )
+        external_keys = (
+            "SOURCE_AKSHARE_ENABLED",
+            "SOURCE_TUSHARE_ENABLED",
+            "SOURCE_EFINANCE_ENABLED",
+            "SOURCE_ITICK_ENABLED",
+            "SOURCE_XTICK_ENABLED",
+            "SOURCE_QUANTDASH_ENABLED",
+            "SOURCE_NBS_ENABLED",
+            "SOURCE_SMM_ENABLED",
+            "SOURCE_POLICY_CRAWLER_ENABLED",
+        )
+
         if self.offline:
-            # 仅用 fixture/mock，避免无 Key 联调时外网源拖垮流水线
-            for key in (
-                "SOURCE_AKSHARE_ENABLED",
-                "SOURCE_TUSHARE_ENABLED",
-                "SOURCE_OPENBB_ENABLED",
-                "SOURCE_EFINANCE_ENABLED",
-                "SOURCE_ITICK_ENABLED",
-                "SOURCE_XTICK_ENABLED",
-                "SOURCE_QUANTDASH_ENABLED",
-                "SOURCE_NBS_ENABLED",
-                "SOURCE_SMM_ENABLED",
-            ):
+            for key in (*intranet_keys, *external_keys):
                 os.environ.setdefault(key, "false")
             os.environ["SOURCE_MOCK_ENABLED"] = "true"
+        else:
+            for key in intranet_keys:
+                os.environ.setdefault(key, "true" if allow_intranet else "false")
+            for key in external_keys:
+                # 外网源默认打开，但 URL 落在内网网段时 registry 会标成 tier=1
+                os.environ.setdefault(key, "true" if allow_external else "false")
+            # OpenBB：若用户关外网但开内网，仍应保留
+            if allow_intranet and not allow_external:
+                os.environ["SOURCE_OPENBB_ENABLED"] = "true"
 
         from research_agent import ResearchAgent as CmbResearchAgent
 
@@ -167,24 +192,24 @@ class ResearchAgent:
             }
         ]
 
-        # offline fixture 仅含 demo-company-001；无样本企业时补一个可命中 fixture 的任务
+        # 样本企业按真实名称建任务，禁止把第一家改写成 fixture demo（否则会丢检索主体）
         enterprises = list(project.sample_enterprises)
         if self.offline and not enterprises:
+            # 仅当问题未点名企业时，才用 fixture 可命中的样例企业跑通离线链路
             enterprises = ["示例集成电路企业"]
 
         for i, name in enumerate(enterprises, start=1):
-            subject_id = (
-                "demo-company-001"
-                if self.offline and i == 1
-                else f"company:{name}"
-            )
             tasks.append(
                 {
                     "task_id": f"{rid}-company-{i:02d}",
                     "request_id": f"{rid}-req-company-{i:02d}",
                     "subject_type": "company",
-                    "subject": name if not (self.offline and i == 1) else "示例集成电路企业",
-                    "subject_id": subject_id,
+                    "subject": name,
+                    "subject_id": (
+                        "demo-company-001"
+                        if name in {"示例集成电路企业", "demo-company-001"}
+                        else f"company:{name}"
+                    ),
                     "research_questions": [
                         f"「{name}」基本面、财务与科技能力如何？",
                         "有哪些资质、处罚诉讼等风险信号？",
@@ -202,7 +227,9 @@ class ResearchAgent:
                         "broker_report",
                         "market",
                     ],
-                    "time_budget_seconds": max(30, self.time_budget_seconds // max(1, len(enterprises))),
+                    "time_budget_seconds": max(
+                        30, self.time_budget_seconds // max(1, len(enterprises))
+                    ),
                     "document_budget": 40 if self.offline else 80,
                     "output_template": "company_standard",
                     "force_refresh": False,
