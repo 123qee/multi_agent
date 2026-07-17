@@ -39,6 +39,13 @@ _ENTERPRISE_HINTS: dict[str, list[str]] = {
         "小鹏",
         "国轩高科",
     ],
+    "光伏": [
+        "隆基绿能",
+        "通威股份",
+        "晶科能源",
+        "天合光能",
+        "晶澳科技",
+    ],
 }
 
 
@@ -105,17 +112,19 @@ class QuestionParser:
             if name in text and name not in found:
                 found.append(name)
 
-        # 「企业A、企业B」粗提
+        # 「样本企业：A、B」/「企业A、企业B」粗提
         m = re.search(
-            r"(?:企业|公司|样本)[：:为是]?\s*([^\n。；;]{4,80})",
+            r"(?:样本企业|样本公司|企业|公司)\s*[：:为是]\s*([^\n。；;]{4,80})",
             text,
         )
         if m:
             chunk = m.group(1)
             stop = {"分层", "评价", "评估", "景气", "分析", "报告", "做", "进行"}
             for part in re.split(r"[、,，/与和及\s]+", chunk):
-                part = part.strip("「」\"'（）() ")
-                if part in stop or any(s in part for s in ("分层", "评价", "评估", "景气度")):
+                part = part.strip("「」\"'（）() ：:")
+                if not part or part in stop:
+                    continue
+                if any(s in part for s in ("分层", "评价", "评估", "景气度")):
                     continue
                 if 2 <= len(part) <= 20 and part not in found:
                     found.append(part)

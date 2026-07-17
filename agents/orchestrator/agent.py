@@ -54,7 +54,8 @@ class OrchestratorAgent:
     def run(self, question: str) -> dict[str, Any]:
         """执行完整问答流水线，产物写入 output/，返回结果摘要。"""
         started = datetime.now()
-        run_id = started.strftime("%Y%m%d_%H%M%S")
+        # 含毫秒，避免批量快测时同一秒 run_id 互相覆盖
+        run_id = started.strftime("%Y%m%d_%H%M%S_%f")[:20]
         trace: list[dict[str, Any]] = []
 
         # 1) 问题解析
