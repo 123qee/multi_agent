@@ -2,8 +2,9 @@
 
 职责：
 - 接收上层调度器传入的 IndustryData / CorporateData / WeightsConfig
-- 用 networkx 做交易额加权图中心度分析
-- 输出标准化分层评价 JSON
+- 用 networkx 做交易额加权图中心度分析（PageRank + Clustering Coefficient）
+- 遵循 prompts.financial_causality 的招行产品因果逻辑
+- 输出标准化分层评价 JSON + AnalysisReport
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from typing import Any
 
 import networkx as nx
 
+from prompts.financial_causality import apply_causality_alerts
 from schemas.evaluation import (
+    AnalysisReport,
     ChainEvaluationOutput,
     CorporateData,
     CorporateDimensionScores,
@@ -123,7 +126,10 @@ class ChainEvaluationAgent:
             centrality=node_centrality,
             warnings=warnings,
         )
-        industry_detail.graph_metrics = graph_metrics
+        industry_detail.graph_metrics = {
+            **graph_metrics,
+            "avg_clustering": self._avg_clustering(graph),
+        }
 
         corporate_layers = self.calculate_corporate_layer(
             corporate_data,
@@ -134,11 +140,20 @@ class ChainEvaluationAgent:
             warnings=warnings,
         )
 
+        analysis_report = self._build_analysis_report(
+            industry_data,
+            industry_detail,
+            corporate_layers,
+            node_centrality,
+            extras=weights_cfg.extras,
+        )
+
         summary = self._build_summary(
             industry_data.industry_chain,
             industry_detail.total_score,
             corporate_layers,
             warnings,
+            analysis_report=analysis_report,
         )
 
         return ChainEvaluationOutput(
@@ -147,6 +162,7 @@ class ChainEvaluationAgent:
             industry_score=industry_detail.total_score,
             industry_detail=industry_detail,
             corporate_layers=corporate_layers,
+            analysis_report=analysis_report,
             weights_used={
                 "industry": weights_cfg.industry.normalized(),
                 "corporate": weights_cfg.corporate.normalized(),
@@ -155,6 +171,45 @@ class ChainEvaluationAgent:
             warnings=warnings,
             summary=summary,
         )
+
+    def calculate_weighted_score(
+        self,
+        dimension_scores: dict[str, float],
+        weights_dict: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """灵活加权接口：维度分 × 权重 → 总分。
+
+        若某维度缺失，自动用其余维度均值补全（相关性补全）。
+        """
+        default_w = IndustryDimensionWeights().normalized()
+        wmap = dict(default_w)
+        if weights_dict:
+            for k, v in weights_dict.items():
+                if k in wmap and v is not None:
+                    wmap[k] = float(v)
+            total_w = sum(wmap.values())
+            if total_w > 0:
+                wmap = {k: v / total_w for k, v in wmap.items()}
+
+        known = [float(v) for v in dimension_scores.values() if v is not None]
+        fill = sum(known) / len(known) if known else _DEFAULT_DIM_SCORE
+        imputed: list[str] = []
+        resolved: dict[str, float] = {}
+        for key in wmap:
+            raw = dimension_scores.get(key)
+            if raw is None:
+                resolved[key] = fill
+                imputed.append(key)
+            else:
+                resolved[key] = float(raw)
+
+        total = sum(resolved[k] * wmap[k] for k in wmap)
+        return {
+            "total_score": round(min(100.0, max(0.0, total)), 2),
+            "resolved_scores": {k: round(v, 2) for k, v in resolved.items()},
+            "weights": {k: round(v, 4) for k, v in wmap.items()},
+            "imputed_dimensions": imputed,
+        }
 
     # ------------------------------------------------------------------
     # 核心方法 1：产业链景气度
@@ -469,6 +524,15 @@ class ChainEvaluationAgent:
         except Exception:
             degree = {n: 0.0 for n in graph.nodes()}
 
+        # 聚类系数（企业协同度）：有向图转无向再算
+        clustering: dict[Any, float] = {}
+        try:
+            if graph.number_of_nodes() > 0:
+                undirected = graph.to_undirected()
+                clustering = nx.clustering(undirected)
+        except Exception:
+            clustering = {n: 0.0 for n in graph.nodes()}
+
         # 加权入度份额（交易额视角的下游重要性）
         in_strength: dict[str, float] = {n: 0.0 for n in graph.nodes()}
         out_strength: dict[str, float] = {n: 0.0 for n in graph.nodes()}
@@ -482,10 +546,20 @@ class ChainEvaluationAgent:
             result[str(n)] = {
                 "pagerank": float(pagerank.get(n, 0.0)),
                 "degree_centrality": float(degree.get(n, 0.0)),
+                "clustering": float(clustering.get(n, 0.0)),
                 "in_strength": float(in_strength.get(n, 0.0)),
                 "out_strength": float(out_strength.get(n, 0.0)),
             }
         return result
+
+    @staticmethod
+    def _avg_clustering(graph: nx.DiGraph) -> float | None:
+        if graph.number_of_nodes() == 0:
+            return None
+        try:
+            return round(float(nx.average_clustering(graph.to_undirected())), 4)
+        except Exception:
+            return None
 
     @staticmethod
     def _pagerank_python(
@@ -694,10 +768,17 @@ class ChainEvaluationAgent:
         hhi = sum(s * s for s in shares)
         # 适度集中最好：过散或过垄断都扣分；以 0.15–0.35 为舒适区
         if 0.15 <= hhi <= 0.35:
-            return 85.0
-        if hhi < 0.15:
-            return 60.0 + hhi / 0.15 * 20.0
-        return max(30.0, 100.0 - (hhi - 0.35) / 0.65 * 70.0)
+            pr_score = 85.0
+        elif hhi < 0.15:
+            pr_score = 60.0 + hhi / 0.15 * 20.0
+        else:
+            pr_score = max(30.0, 100.0 - (hhi - 0.35) / 0.65 * 70.0)
+
+        # 聚类系数：协同网络越密越好（招行视角：企业协同度）
+        clusters = [v.get("clustering", 0.0) for v in centrality.values()]
+        avg_c = sum(clusters) / len(clusters) if clusters else 0.0
+        cluster_score = max(0.0, min(100.0, avg_c * 100.0))
+        return 0.7 * pr_score + 0.3 * cluster_score
 
     def _score_chain_performance(self, ent: CorporateMetrics) -> float:
         parts: list[float] = []
@@ -855,22 +936,134 @@ class ChainEvaluationAgent:
             warnings.append(f"WeightsConfig 无效，回退默认权重：{exc}")
             return self.default_weights
 
+    def _build_analysis_report(
+        self,
+        industry: IndustryData,
+        industry_detail: IndustryEvaluationResult,
+        layers: list[CorporateLayerResult],
+        centrality: dict[str, dict[str, float]],
+        *,
+        extras: dict[str, Any],
+    ) -> AnalysisReport:
+        """Top_Risk_Nodes / High_Value_Targets / System_Alerts（金融因果）。"""
+        extras = extras or {}
+        chain_metrics = dict(extras.get("chain_metrics") or {})
+        if industry.extras:
+            for k, v in industry.extras.items():
+                chain_metrics.setdefault(k, v)
+
+        dim_scores = {
+            d.dimension: d.raw_score for d in industry_detail.dimensions
+        }
+
+        # Top_Risk_Nodes：高 PageRank + 低连接冗余 → 卡脖子/唯一网关
+        risk_candidates: list[dict[str, Any]] = []
+        for name, metrics in centrality.items():
+            pr = float(metrics.get("pagerank", 0.0))
+            deg = float(metrics.get("degree_centrality", 0.0))
+            risk_score = pr * 100.0 * (1.0 - min(deg, 1.0) * 0.5)
+            risk_candidates.append(
+                {
+                    "name": name,
+                    "score": round(risk_score, 2),
+                    "pagerank": round(pr, 6),
+                    "degree_centrality": round(deg, 4),
+                    "reason": (
+                        "资金流支配地位高且连接冗余不足，疑似卡脖子/唯一支付网关节点"
+                        if pr > 0 and deg < 0.4
+                        else "链上关键节点，需关注供应/结算替代弹性"
+                    ),
+                }
+            )
+        risk_candidates.sort(key=lambda x: x["score"], reverse=True)
+        top_risk = risk_candidates[:3]
+
+        # High_Value_Targets：核心/骨干 + 高 PageRank
+        high_value: list[dict[str, Any]] = []
+        for c in layers:
+            if not c.scored or c.layer in {
+                CorporateLayer.EDGE,
+                CorporateLayer.INSUFFICIENT,
+            }:
+                continue
+            if c.layer in {CorporateLayer.CORE, CorporateLayer.BACKBONE} or (
+                c.total_score is not None and c.total_score >= 60
+            ):
+                high_value.append(
+                    {
+                        "name": c.name,
+                        "layer": c.layer.value,
+                        "score": c.total_score,
+                        "pagerank": c.pagerank,
+                        "reason": (
+                            "链上地位与经营表现兼顾，建议作为优先营销/链主拓展对象"
+                            if c.layer == CorporateLayer.CORE
+                            else "骨干客群，适合重点培育与场景共建"
+                        ),
+                    }
+                )
+        high_value.sort(
+            key=lambda x: (x.get("score") is not None, x.get("score") or 0),
+            reverse=True,
+        )
+        high_value = high_value[:8]
+
+        system_alerts = apply_causality_alerts(
+            dimension_scores=dim_scores,
+            metrics=chain_metrics,
+            margin_concentration=chain_metrics.get("margin_concentration"),
+            avg_dso_days=chain_metrics.get("avg_dso_days"),
+            production_sales_ratio=chain_metrics.get("production_sales_ratio"),
+            inventory_turnover=(
+                chain_metrics.get("inventory_turnover")
+                or industry.inventory_turnover
+            ),
+        )
+        # 清洗阶段预识别的因果线索并入
+        for note in extras.get("causality_notes") or []:
+            if note and note not in system_alerts:
+                system_alerts.append(str(note))
+
+        causality_applied: list[str] = []
+        alert_text = "；".join(system_alerts)
+        if "传导" in alert_text or "账期" in alert_text or "信贷" in alert_text:
+            causality_applied.append("transmission")
+        if "利润" in alert_text or "链主" in alert_text:
+            causality_applied.append("value_distribution")
+        if "经营风险" in alert_text or "供需" in alert_text:
+            causality_applied.append("supply_demand")
+        if "断链" in alert_text or "支付" in alert_text or "替代" in alert_text:
+            causality_applied.append("break_chain")
+
+        return AnalysisReport(
+            top_risk_nodes=top_risk,
+            high_value_targets=high_value,
+            system_alerts=system_alerts,
+            causality_applied=causality_applied,
+        )
+
     @staticmethod
     def _build_summary(
         chain_name: str,
         industry_score: float,
         layers: list[CorporateLayerResult],
         warnings: list[str],
+        *,
+        analysis_report: AnalysisReport | None = None,
     ) -> str:
         counts = {layer: 0 for layer in CorporateLayer}
         for item in layers:
             counts[item.layer] += 1
         layer_txt = "、".join(f"{k.value}{v}家" for k, v in counts.items() if v)
         warn_txt = f"；容错提示 {len(warnings)} 条" if warnings else ""
+        alert_txt = ""
+        if analysis_report and analysis_report.system_alerts:
+            alert_txt = f"；告警：{analysis_report.system_alerts[0]}"
         return (
             f"「{chain_name}」产业链景气度得分 {industry_score:.2f}/100；"
             f"企业分层 {len(layers)} 家"
             + (f"（{layer_txt}）" if layer_txt else "")
             + warn_txt
+            + alert_txt
             + "。"
         )

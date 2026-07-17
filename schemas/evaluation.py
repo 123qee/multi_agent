@@ -282,6 +282,27 @@ class CorporateLayerResult(BaseModel):
     notes: str = ""
 
 
+class AnalysisReport(BaseModel):
+    """建模业务输出：风险节点、高价值客群与景气度告警（招行产品视角）。"""
+
+    top_risk_nodes: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="断链风险最高的前 3 个节点：name/score/reason",
+    )
+    high_value_targets: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="结合地位与经营表现，优先营销客户列表",
+    )
+    system_alerts: list[str] = Field(
+        default_factory=list,
+        description="对产业链景气度的简短评估建议",
+    )
+    causality_applied: list[str] = Field(
+        default_factory=list,
+        description="本轮触发的金融因果律 key",
+    )
+
+
 class ChainEvaluationOutput(BaseModel):
     """ChainEvaluationAgent 标准 JSON 输出。"""
 
@@ -290,6 +311,10 @@ class ChainEvaluationOutput(BaseModel):
     industry_score: float = Field(..., ge=0, le=100, description="产业链总体得分")
     industry_detail: IndustryEvaluationResult
     corporate_layers: list[CorporateLayerResult] = Field(default_factory=list)
+    analysis_report: AnalysisReport | None = Field(
+        default=None,
+        description="Top_Risk_Nodes / High_Value_Targets / System_Alerts",
+    )
     weights_used: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     summary: str = ""

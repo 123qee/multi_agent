@@ -1,4 +1,4 @@
-"""主控 Agent：协调路由 → 检索 → 风险审计 → 景气建模 → 问答报告。"""
+"""主控 Agent：协调路由 → 检索 → 数据清理 → 风险审计 → 景气建模 → 问答报告。"""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from agents.chain_evaluation import ChainEvaluationAgent
+from agents.data_cleaning import DataCleaningAgent
 from agents.research import ResearchAgent
 from agents.risk_audit import RiskAuditAgent
 from agents.router import RouterAgent
+from schemas.cleaning import CleanedFeaturePack
 from schemas.evaluation import ChainEvaluationOutput
 from schemas.project import AgentName, ProjectInput, RouterOutput, TaskStatus
 from schemas.risk import EvidencePack, RiskAuditOutput
@@ -27,7 +29,7 @@ class OrchestratorAgent:
 
     调用链：
     question → 解析 ProjectInput → Router 规划
-            → Research 证据包 → RiskAudit → ChainEvaluation
+            → Research 证据包 → DataCleaning → RiskAudit → ChainEvaluation
             → Report/问答 → 写入 output/
     """
 
@@ -44,6 +46,7 @@ class OrchestratorAgent:
         self.parser = QuestionParser()
         self.router = RouterAgent(use_llm=use_llm)
         self.research = ResearchAgent(use_llm=use_llm)
+        self.data_cleaning = DataCleaningAgent()
         self.risk_audit = RiskAuditAgent(use_llm=use_llm)
         self.chain_eval = ChainEvaluationAgent()
         self.report = ReportAdapter(use_llm=use_llm)
@@ -80,6 +83,7 @@ class OrchestratorAgent:
 
         artifacts: dict[str, Any] = {}
         evidence: EvidencePack | None = None
+        cleaned: CleanedFeaturePack | None = None
         risk: RiskAuditOutput | None = None
         evaluation: ChainEvaluationOutput | None = None
         errors: list[str] = []
@@ -114,6 +118,32 @@ class OrchestratorAgent:
                         }
                     )
 
+                elif task.agent == AgentName.DATA_CLEANING:
+                    if evidence is None:
+                        raise RuntimeError("缺少 evidence_pack，无法执行数据清理")
+                    cleaned = self.data_cleaning.clean(evidence, project)
+                    artifacts["cleaned_features"] = cleaned.model_dump(mode="json")
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="cleaned_features",
+                        artifact_value={
+                            "feature_count": len(cleaned.features),
+                            "enterprise_count": len(cleaned.enterprises),
+                            "dimension_hints": len(cleaned.dimension_hints),
+                        },
+                    )
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "features": len(cleaned.features),
+                            "imputation": len(cleaned.imputation_log),
+                            "summary": cleaned.summary,
+                        }
+                    )
+
                 elif task.agent == AgentName.RISK_AUDIT:
                     if evidence is None:
                         raise RuntimeError("缺少 evidence_pack，无法执行风险审计")
@@ -141,34 +171,40 @@ class OrchestratorAgent:
                     if evidence is None:
                         raise RuntimeError("缺少 evidence_pack，无法执行景气建模")
                     industry, corporate = build_evaluation_inputs(
-                        project, evidence, risk
+                        project, evidence, risk, cleaned
                     )
-                    weights = None
-                    if risk is not None or evidence is not None:
-                        model_in = (
-                            risk.to_model_inputs() if risk is not None else {}
+                    extras: dict[str, Any] = {
+                        "insufficient_data_enterprises": list(
+                            (evidence.extras or {}).get(
+                                "insufficient_data_enterprises"
+                            )
+                            or []
+                        ),
+                    }
+                    if cleaned is not None:
+                        extras["chain_metrics"] = dict(cleaned.chain_metrics or {})
+                        extras["causality_notes"] = list(cleaned.causality_notes or [])
+                        extras["cleaned_dimension_hints"] = [
+                            h.model_dump(mode="json") for h in cleaned.dimension_hints
+                        ]
+                    if risk is not None:
+                        model_in = risk.to_model_inputs()
+                        extras["risk_weight_by_name"] = model_in.get(
+                            "weight_by_target", {}
                         )
-                        weights = {
-                            "extras": {
-                                "risk_weight_by_name": model_in.get(
-                                    "weight_by_target", {}
-                                ),
-                                "risk_action_by_name": model_in.get(
-                                    "action_by_target", {}
-                                ),
-                                "insufficient_data_enterprises": list(
-                                    (evidence.extras or {}).get(
-                                        "insufficient_data_enterprises"
-                                    )
-                                    or []
-                                ),
-                            }
-                        }
+                        extras["risk_action_by_name"] = model_in.get(
+                            "action_by_target", {}
+                        )
+                    weights = {"extras": extras}
                     evaluation = self.chain_eval.process(
                         industry, corporate, weights
                     )
                     artifacts["prosperity_scores"] = evaluation.model_dump(mode="json")
                     artifacts["chain_map"] = evaluation.industry_detail.graph_metrics
+                    if evaluation.analysis_report is not None:
+                        artifacts["analysis_report"] = (
+                            evaluation.analysis_report.model_dump(mode="json")
+                        )
                     plan = self.router.mark_task_done(
                         plan,
                         task.task_id,
@@ -178,7 +214,6 @@ class OrchestratorAgent:
                             "corporate_count": len(evaluation.corporate_layers),
                         },
                     )
-                    # 同步标记 chain_map
                     plan = plan.model_copy(
                         update={
                             "global_state": plan.global_state.model_copy(
@@ -197,6 +232,11 @@ class OrchestratorAgent:
                             "agent": task.agent.value,
                             "status": "done",
                             "industry_score": evaluation.industry_score,
+                            "system_alerts": (
+                                evaluation.analysis_report.system_alerts
+                                if evaluation.analysis_report
+                                else []
+                            ),
                         }
                     )
 
@@ -207,6 +247,7 @@ class OrchestratorAgent:
                         plan_summary=plan.execution_plan_summary,
                         risk=risk,
                         evaluation=evaluation,
+                        cleaned=cleaned,
                         artifacts_meta={
                             "keys": list(artifacts.keys()),
                             "phase": plan.global_state.phase,
@@ -230,7 +271,6 @@ class OrchestratorAgent:
                     )
 
                 else:
-                    # 未知 agent：跳过但记录
                     plan = self._mark_skipped(plan, task.task_id)
                     trace.append(
                         {
@@ -251,10 +291,8 @@ class OrchestratorAgent:
                         "error": str(exc),
                     }
                 )
-                # 标记失败后继续尝试非依赖任务意义不大，中断后续强依赖
                 break
 
-        # 若报告任务因前置失败未跑，仍尽量生成问答
         if "report_draft" not in artifacts:
             qa = self.report.answer(
                 question,
@@ -262,6 +300,7 @@ class OrchestratorAgent:
                 plan_summary=plan.execution_plan_summary,
                 risk=risk,
                 evaluation=evaluation,
+                cleaned=cleaned,
                 artifacts_meta={"keys": list(artifacts.keys()), "partial": True},
             )
             artifacts["report_draft"] = qa
@@ -296,6 +335,11 @@ class OrchestratorAgent:
                 }
                 for c in (evaluation.corporate_layers if evaluation else [])
             ],
+            "analysis_report": (
+                evaluation.analysis_report.model_dump(mode="json")
+                if evaluation and evaluation.analysis_report
+                else None
+            ),
             "trace": trace,
             "errors": errors,
             "started_at": started.isoformat(timespec="seconds"),
@@ -310,6 +354,7 @@ class OrchestratorAgent:
             plan=plan,
             artifacts=artifacts,
             evidence=evidence,
+            cleaned=cleaned,
             risk=risk,
             evaluation=evaluation,
         )
@@ -335,6 +380,7 @@ class OrchestratorAgent:
         plan: RouterOutput,
         artifacts: dict[str, Any],
         evidence: EvidencePack | None,
+        cleaned: CleanedFeaturePack | None,
         risk: RiskAuditOutput | None,
         evaluation: ChainEvaluationOutput | None,
     ) -> dict[str, Path]:
@@ -376,6 +422,14 @@ class OrchestratorAgent:
             )
             paths["evidence_pack"] = p
 
+        if cleaned is not None:
+            p = run_dir / "cleaned_features.json"
+            p.write_text(
+                cleaned.model_dump_json(indent=2, exclude_none=True),
+                encoding="utf-8",
+            )
+            paths["cleaned_features"] = p
+
         if risk is not None:
             p = run_dir / "risk_annotations.json"
             p.write_text(
@@ -392,7 +446,6 @@ class OrchestratorAgent:
             )
             paths["prosperity_scores"] = p
 
-        # 最新一次运行快捷副本
         latest_dir = self.output_dir / "latest"
         latest_dir.mkdir(parents=True, exist_ok=True)
         latest_paths: dict[str, Path] = {}
@@ -402,7 +455,6 @@ class OrchestratorAgent:
             latest_paths[f"latest_{key}"] = dest
         paths.update(latest_paths)
 
-        # 索引
         index_path = self.output_dir / "index.jsonl"
         with index_path.open("a", encoding="utf-8") as fp:
             fp.write(

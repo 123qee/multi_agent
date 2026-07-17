@@ -14,6 +14,7 @@ class AgentName(str, Enum):
 
     ROUTER = "router"
     RESEARCH = "research"
+    DATA_CLEANING = "data_cleaning"
     RISK_AUDIT = "risk_audit"
     CHAIN_PROSPERITY = "chain_prosperity"
     REPORT = "report"

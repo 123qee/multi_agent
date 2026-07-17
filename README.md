@@ -12,12 +12,13 @@ multi_Agent/
 │   │   ├── agent.py         # 门面（对接主控 EvidencePack）
 │   │   ├── cmb-research-agent-0.2.0-.../  # 行研内核包
 │   │   └── fixtures/        # 离线 fixture
+│   ├── data_cleaning/       # 数据清理（建模特征工程）
 │   ├── router/              # 路由规划
 │   ├── risk_audit/          # 风险审计
-│   ├── chain_evaluation/    # 景气度建模
+│   ├── chain_evaluation/    # 景气度建模（含金融因果 AnalysisReport）
 │   └── orchestrator/        # 主控编排逻辑（由根目录 CLI 调用）
 ├── tools/                   # 外部数据工具（api_client.py / crawler.py）
-├── prompts/                 # 各 Agent System Prompt 与 Few-shot 模板
+├── prompts/                 # Agent 提示词 + 金融指标/因果参考（financial_causality.py）
 ├── schemas/                 # 结构化契约
 ├── llm/                     # 大模型客户端
 ├── output/                  # 运行产物（标准文档输出目录）
@@ -72,17 +73,19 @@ python orchestrator.py -q "新能源车产业链景气如何？" --no-llm
 - `result.json` — 完整结果
 - `plan.json` — 路由计划
 - `evidence_pack.json` — 行研证据包
+- `cleaned_features.json` — 数据清理特征包（建模用）
 - `risk_annotations.json` — 风险审计结论
-- `prosperity_scores.json` — 景气度建模结果
+- `prosperity_scores.json` — 景气度建模结果（含 AnalysisReport）
 
 ## 流水线
 
 ```text
 question
   → 路由规划（router）
-  → 行研检索（agents/research，包装 cmb-research-agent）
+  → 行研检索（agents/research）
+  → 数据清理（agents/data_cleaning：量化指标 → 0–1 特征）
   → 风险审计（risk_audit）
-  → 景气建模（chain_evaluation，含风险维度）
+  → 景气建模（chain_evaluation，含金融因果告警）
   → 报告 → output/
 ```
 

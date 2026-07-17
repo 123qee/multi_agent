@@ -39,9 +39,10 @@ class RouterAgent:
 
     AGENT_NAME = AgentName.ROUTER
 
-    # 标准流水线：检索 → 风险审计 → 建模 → 报告
+    # 标准流水线：检索 → 数据清理 → 风险审计 → 建模 → 报告
     PIPELINE_ORDER = (
         AgentName.RESEARCH,
+        AgentName.DATA_CLEANING,
         AgentName.RISK_AUDIT,
         AgentName.CHAIN_PROSPERITY,
         AgentName.REPORT,
@@ -121,7 +122,10 @@ class RouterAgent:
         if AgentName.RESEARCH in must_rerun:
             must_rerun.update(self.PIPELINE_ORDER)
 
-        # 风险结论是建模维度：风险重跑 → 建模联动；建模/风险变更 → 报告重出
+        # 清理变更 → 下游建模/报告联动；风险变更 → 建模联动
+        if AgentName.DATA_CLEANING in must_rerun:
+            must_rerun.add(AgentName.CHAIN_PROSPERITY)
+            must_rerun.add(AgentName.REPORT)
         if AgentName.RISK_AUDIT in must_rerun:
             must_rerun.add(AgentName.CHAIN_PROSPERITY)
             must_rerun.add(AgentName.REPORT)
@@ -147,6 +151,13 @@ class RouterAgent:
                 and agent not in triggered
             ):
                 reason_parts.append("风险结论变更，需重跑建模")
+            if (
+                agent == AgentName.CHAIN_PROSPERITY
+                and should
+                and AgentName.DATA_CLEANING in triggered
+                and agent not in triggered
+            ):
+                reason_parts.append("清洗特征变更，需重跑建模")
             if agent == AgentName.REPORT and should and agent not in triggered:
                 reason_parts.append("上游分析变更，需重出报告")
 
@@ -270,6 +281,21 @@ class RouterAgent:
                 priority=1,
             ),
             AgentTask(
+                task_id="task_data_cleaning",
+                agent=AgentName.DATA_CLEANING,
+                title="按建模维度清理行研数据",
+                objective=(
+                    "对照六维建模与金融量化指标，对证据包做字段筛选、特征工程（0–1）"
+                    "与缺失补全，输出 CleanedFeaturePack 供建模消费"
+                ),
+                depends_on=["task_research"],
+                parallel_group=None,
+                inputs_needed=["evidence_pack", "project_input"],
+                expected_outputs=["cleaned_features"],
+                status=TaskStatus.PENDING,
+                priority=2,
+            ),
+            AgentTask(
                 task_id="task_risk_audit",
                 agent=AgentName.RISK_AUDIT,
                 title="风险与合规审计",
@@ -278,7 +304,7 @@ class RouterAgent:
                     "输出结构化风险结论（等级/类型/影响对象/建议权重），供建模消费"
                 ),
                 depends_on=["task_research"],
-                parallel_group=None,
+                parallel_group="post_research",
                 inputs_needed=["evidence_pack"],
                 expected_outputs=["risk_annotations"],
                 status=TaskStatus.PENDING,
@@ -293,23 +319,41 @@ class RouterAgent:
                     agent=AgentName.CHAIN_PROSPERITY,
                     title=f"建模「{chain}」链结构与景气度",
                     objective=(
-                        "还原链上位置、权重与协同关系；"
-                        "对传导效率、价值分配、供需匹配、企业协同度、外部环境打分；"
-                        "将风险审计结论作为风险维度纳入建模"
+                        "消费清洗特征与风险结论；"
+                        "用 networkx 计算 PageRank/协同度；"
+                        "对传导效率、价值分配、供需匹配等打分；"
+                        "输出 AnalysisReport（断链节点/高价值客群/因果告警）"
                     ),
-                    depends_on=["task_research", "task_risk_audit"],
+                    depends_on=[
+                        "task_research",
+                        "task_data_cleaning",
+                        "task_risk_audit",
+                    ],
                     parallel_group=None,
-                    inputs_needed=["evidence_pack", "risk_annotations"],
-                    expected_outputs=["chain_map", "prosperity_scores"],
+                    inputs_needed=[
+                        "evidence_pack",
+                        "cleaned_features",
+                        "risk_annotations",
+                    ],
+                    expected_outputs=[
+                        "chain_map",
+                        "prosperity_scores",
+                        "analysis_report",
+                    ],
                     status=TaskStatus.PENDING,
                     priority=3,
                 )
             )
 
-        report_inputs = ["risk_annotations"]
-        report_deps = ["task_research", "task_risk_audit"]
+        report_inputs = ["risk_annotations", "cleaned_features"]
+        report_deps = ["task_research", "task_data_cleaning", "task_risk_audit"]
         if include_chain:
-            report_inputs = ["chain_map", "prosperity_scores", "risk_annotations"]
+            report_inputs = [
+                "chain_map",
+                "prosperity_scores",
+                "risk_annotations",
+                "cleaned_features",
+            ]
             report_deps.append("task_chain_prosperity")
 
         tasks.append(
@@ -318,8 +362,8 @@ class RouterAgent:
                 agent=AgentName.REPORT,
                 title="分层评价并生成标准格式文档",
                 objective=(
-                    "综合链结构、景气度建模（含风险维度）进行分层；"
-                    "生成标准格式说明文档写入 output/（不含产品建议）；提交人工确认"
+                    "综合清洗特征、链结构、景气度建模（含风险与金融因果）进行分层；"
+                    "生成标准格式说明文档写入 output/；提交人工确认"
                 ),
                 depends_on=report_deps,
                 parallel_group=None,
@@ -359,7 +403,8 @@ class RouterAgent:
 
         summary = (
             f"针对「{chain}」产业链评估项目，按 "
-            f"检索 → 风险审计 → 景气度建模（含风险维度）→ 分层报告 → 人工确认 的顺序执行。"
+            f"检索 → 数据清理 → 风险审计 → 景气度建模（含金融因果）→ 分层报告 → 人工确认 "
+            f"的顺序执行。"
             f"样本企业：{('、'.join(enterprises) if enterprises else '待补全')}。"
         )
 
@@ -423,6 +468,25 @@ class RouterAgent:
                 suggested_sources=["年报/半年报", "行业成本研报", "公告"],
             ),
             DataRequirement(
+                category="finance",
+                name="结算账期与资金沉淀指标",
+                description=(
+                    "DSO/DPO、活期沉淀率等，支撑传导效率与招行资金池价值评估；"
+                    "由数据清理 Agent 标准化为 0–1 特征"
+                ),
+                required=False,
+                target_entities=list(ents) + [chain],
+                suggested_sources=["行内流水", "ERP 账期", "结算账户"],
+            ),
+            DataRequirement(
+                category="chain",
+                name="供应商替代性与产销比",
+                description="替代性系数、产销比指数，支撑断链风险与供需匹配建模",
+                required=True,
+                target_entities=list(ents) + [chain],
+                suggested_sources=["供应链披露", "产能利用率", "在手订单"],
+            ),
+            DataRequirement(
                 category="risk",
                 name="法律合规与舆情风险信息",
                 description="诉讼、处罚、合规事件及适用法规，供风险审计产出结构化结论",
@@ -471,6 +535,17 @@ class RouterAgent:
                 )
             )
 
+        if "cleaned_features" not in artifacts and "evidence_pack" in artifacts:
+            gaps.append(
+                GapItem(
+                    gap_id="gap_no_cleaned",
+                    severity="info",
+                    description="尚无清洗特征包，需执行数据清理 Agent",
+                    related_tasks=["task_data_cleaning", "task_chain_prosperity"],
+                    suggested_action="启动 task_data_cleaning",
+                )
+            )
+
         # 报告任务存在但关键分析产物缺失
         needed_for_report = []
         task_ids = {t.task_id for t in tasks}
@@ -491,7 +566,7 @@ class RouterAgent:
                     )
                 )
 
-        # 建模依赖风险结论
+        # 建模依赖风险结论与清洗特征
         if (
             "task_chain_prosperity" in task_ids
             and "risk_annotations" not in artifacts
@@ -504,6 +579,20 @@ class RouterAgent:
                     description="建模依赖风险结论，尚无 risk_annotations",
                     related_tasks=["task_risk_audit", "task_chain_prosperity"],
                     suggested_action="先执行 task_risk_audit",
+                )
+            )
+        if (
+            "task_chain_prosperity" in task_ids
+            and "cleaned_features" not in artifacts
+            and "evidence_pack" in artifacts
+        ):
+            gaps.append(
+                GapItem(
+                    gap_id="gap_clean_before_model",
+                    severity="blocking",
+                    description="建模依赖清洗特征，尚无 cleaned_features",
+                    related_tasks=["task_data_cleaning", "task_chain_prosperity"],
+                    suggested_action="先执行 task_data_cleaning",
                 )
             )
 
@@ -609,6 +698,7 @@ class RouterAgent:
     def _artifact_key(agent: AgentName) -> str | None:
         return {
             AgentName.RESEARCH: "evidence_pack",
+            AgentName.DATA_CLEANING: "cleaned_features",
             AgentName.RISK_AUDIT: "risk_annotations",
             AgentName.CHAIN_PROSPERITY: "prosperity_scores",
             AgentName.REPORT: "report_draft",
@@ -618,6 +708,7 @@ class RouterAgent:
     def _completed_agents_from_artifacts(artifacts: dict[str, Any]) -> list[AgentName]:
         mapping = {
             "evidence_pack": AgentName.RESEARCH,
+            "cleaned_features": AgentName.DATA_CLEANING,
             "risk_annotations": AgentName.RISK_AUDIT,
             "prosperity_scores": AgentName.CHAIN_PROSPERITY,
             "report_draft": AgentName.REPORT,
@@ -670,6 +761,7 @@ class RouterAgent:
         analysis_ids = [
             tid
             for tid in (
+                "task_data_cleaning",
                 "task_risk_audit",
                 "task_chain_prosperity",
             )
@@ -689,6 +781,7 @@ class RouterAgent:
     def _artifact_present(task_id: str, artifacts: dict[str, Any]) -> bool:
         mapping = {
             "task_research": "evidence_pack",
+            "task_data_cleaning": "cleaned_features",
             "task_risk_audit": "risk_annotations",
             "task_chain_prosperity": "prosperity_scores",
             "task_report": "report_draft",
