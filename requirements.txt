@@ -3,3 +3,5 @@ python-dotenv==1.2.2
 requests==2.34.2
 networkx==3.6.1
 numpy==2.5.1
+akshare==1.18.64
+pypdf==6.14.2

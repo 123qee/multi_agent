@@ -91,6 +91,46 @@
       "used_by_agent": ["research"],
       "tool": "research_agent.sources.search.SearchApiSource + tools.api_client.ApiClient",
       "notes": "外网搜索发现层（需 TAVILY_API_KEY）；结果须经检索清洗与交叉验证后才入 claims"
+    },
+    {
+      "id": "baidu_ai_search_api",
+      "name": "百度AI搜索",
+      "url_or_channel": "https://qianfan.baidubce.com/v2/ai_search/web_search",
+      "type": "rest_api",
+      "realtime": true,
+      "used_by_agent": ["research", "risk_audit"],
+      "tool": "research_agent.sources.search.SearchApiSource + tools.api_client.ApiClient",
+      "notes": "百度官方全网实时搜索API（需 BAIDU_AI_SEARCH_API_KEY）；使用year时效过滤，禁止以HTML爬虫替代正式接口"
+    },
+    {
+      "id": "bing_news_rss",
+      "name": "Bing News RSS",
+      "url_or_channel": "https://www.bing.com/news/search?format=rss",
+      "type": "public_rss",
+      "realtime": true,
+      "used_by_agent": ["research", "risk_audit"],
+      "tool": "research_agent.sources.search.BingNewsRssSource + tools.api_client.ApiClient",
+      "notes": "无账号新闻发现兜底，低于正式搜索API；无SLA，候选须取得全文并交叉验证"
+    },
+    {
+      "id": "public_web_fulltext",
+      "name": "受控公开网页与PDF正文抓取",
+      "url_or_channel": "搜索结果中的获准HTTPS URL",
+      "type": "controlled_web_crawl",
+      "realtime": true,
+      "used_by_agent": ["research", "risk_audit", "chain_evaluation"],
+      "tool": "research_agent.tools.crawler.PolicyCrawler",
+      "notes": "显式审批后启用；执行域名白名单、robots、限速、大小限制和PDF文本提取"
+    },
+    {
+      "id": "akshare_public_finance",
+      "name": "AKShare公开金融数据",
+      "url_or_channel": "AKShare SDK（东财/同花顺等公开页面适配）",
+      "type": "python_sdk_scraping",
+      "realtime": true,
+      "used_by_agent": ["research", "chain_evaluation"],
+      "tool": "research_agent.sources.python_libs.AkshareSource",
+      "notes": "无需账号但需抓取审批；覆盖基本信息、主营、财务、行情、新闻和研报目录"
     }
   ],
   "routing_policy": {

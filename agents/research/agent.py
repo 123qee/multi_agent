@@ -22,6 +22,30 @@ _HERE = Path(__file__).resolve().parent
 _LIB = _HERE / "cmb-research-agent-0.2.0-20260717-093530" / "src"
 _DEFAULT_FIXTURE = _HERE / "fixtures" / "sample_research.json"
 
+_CHAIN_LEADERS = {
+    "半导体": ["沪硅产业", "北方华创", "中微公司", "中芯国际", "华虹公司", "长电科技", "通富微电"],
+}
+_CHAIN_LEADER_SYMBOLS = {
+    "半导体": {
+        "沪硅产业": "688126",
+        "北方华创": "002371",
+        "中微公司": "688012",
+        "中芯国际": "688981",
+        "华虹公司": "688347",
+        "长电科技": "600584",
+        "通富微电": "002156",
+    },
+}
+_CHAIN_STAGES = {
+    "半导体": {
+        "上游材料": ["沪硅产业"],
+        "上游设备": ["北方华创", "中微公司"],
+        "中游晶圆制造": ["中芯国际", "华虹公司"],
+        "下游封装测试": ["长电科技", "通富微电"],
+        "下游应用需求": ["消费电子", "汽车电子", "工业控制", "人工智能算力"],
+    }
+}
+
 if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
 
@@ -128,6 +152,8 @@ class ResearchAgent:
             "SOURCE_POLICY_CRAWLER_ENABLED",
             "SOURCE_BRAVE_SEARCH_ENABLED",
             "SOURCE_TAVILY_SEARCH_ENABLED",
+            "SOURCE_BAIDU_SEARCH_ENABLED",
+            "SOURCE_BING_NEWS_RSS_ENABLED",
         )
 
         if self.offline:
@@ -146,10 +172,9 @@ class ResearchAgent:
 
         from research_agent import ResearchAgent as CmbResearchAgent
 
-        fixture = self.fixture_path if self.fixture_path.exists() else None
-        agent = CmbResearchAgent.from_env(
-            fixture_path=fixture if (self.offline or fixture) else None
-        )
+        # 在线验证必须排除 fixture，否则样例数据会被误判成真实召回。
+        fixture = self.fixture_path if self.offline and self.fixture_path.exists() else None
+        agent = CmbResearchAgent.from_env(fixture_path=fixture)
 
         tasks = self._build_tasks(project)
         packages: list[Any] = []
@@ -166,6 +191,9 @@ class ResearchAgent:
     def _build_tasks(self, project: ProjectInput) -> list[dict[str, Any]]:
         today = date.today().isoformat()
         rid = project.project_id or uuid.uuid4().hex[:12]
+        chain_leaders = list(
+            dict.fromkeys([*_CHAIN_LEADERS.get(project.industry_chain, []), *project.sample_enterprises])
+        )
         tasks: list[dict[str, Any]] = [
             {
                 "task_id": f"{rid}-industry",
@@ -174,9 +202,13 @@ class ResearchAgent:
                 "subject": project.industry_chain,
                 "subject_id": f"industry:{project.industry_chain}",
                 "research_questions": [
-                    f"「{project.industry_chain}」产业链结构、供需与政策环境如何？",
-                    "有哪些关键合规与监管政策？",
-                    "行业景气与价格/产能信号有哪些？",
+                    f"「{project.industry_chain}」上游材料和设备、中游设计制造、下游封测与应用的结构及龙头年报信息是什么？",
+                    "近12个月上中下游价格、出货量、交付周期和结算账期如何传导？",
+                    "近24个月各环节毛利率、净利率和ROE如何分布，利润是否过度集中？",
+                    "产能利用率、扩产、库存、订单和下游需求是否匹配？",
+                    "供应商和客户连接、前五大集中度及产业链协同情况如何？",
+                    "光刻机、EDA、核心IP、特种材料和出口管制等断链风险有哪些？",
+                    "近24个月产业政策、监管、补贴、税收和外部制裁如何影响各环节？",
                 ],
                 "as_of_date": today,
                 "depth": "scan" if self.offline else "standard",
@@ -189,9 +221,25 @@ class ResearchAgent:
                     "news_sentiment",
                 ],
                 "time_budget_seconds": self.time_budget_seconds,
-                "document_budget": 50 if self.offline else 100,
+                "document_budget": 50 if self.offline else 300,
                 "output_template": "industry_standard",
                 "force_refresh": False,
+                "source_parameters": {
+                    "retrieval": {
+                        "max_queries": 50,
+                        "enable_hyde": True,
+                        "chain_leaders": chain_leaders,
+                        "chain_stages": _CHAIN_STAGES.get(project.industry_chain, {}),
+                        "chain_leader_symbols": _CHAIN_LEADER_SYMBOLS.get(
+                            project.industry_chain, {}
+                        ),
+                        "max_age_days": 730,
+                        "news_max_age_days": 365,
+                        "risk_max_age_days": 365,
+                        "policy_max_age_days": 730,
+                        "annual_report_max_age_days": 730,
+                    }
+                },
             }
         ]
 
@@ -202,6 +250,18 @@ class ResearchAgent:
             enterprises = ["示例集成电路企业"]
 
         for i, name in enumerate(enterprises, start=1):
+            aliases = {
+                "中芯国际": ["SMIC", "Semiconductor Manufacturing International Corporation"],
+                "中芯国际集成电路制造有限公司": [
+                    "中芯国际",
+                    "SMIC",
+                    "Semiconductor Manufacturing International Corporation",
+                ],
+            }.get(name, [])
+            listed_identity = {
+                "中芯国际": ("688981", "SH"),
+                "中芯国际集成电路制造有限公司": ("688981", "SH"),
+            }.get(name)
             tasks.append(
                 {
                     "task_id": f"{rid}-company-{i:02d}",
@@ -213,10 +273,13 @@ class ResearchAgent:
                         if name in {"示例集成电路企业", "demo-company-001"}
                         else f"company:{name}"
                     ),
+                    "symbol": listed_identity[0] if listed_identity else None,
+                    "market": listed_identity[1] if listed_identity else None,
                     "research_questions": [
-                        f"「{name}」基本面、财务与科技能力如何？",
-                        "有哪些资质、处罚诉讼等风险信号？",
-                        f"该企业在「{project.industry_chain}」链上的角色与政策影响？",
+                        f"「{name}」近24个月基本信息、年报财务、产能、订单、资本开支和研发能力如何？",
+                        "近12个月有哪些新闻舆情、监管问询、处罚、诉讼、制裁和供应链风险？",
+                        f"该企业在「{project.industry_chain}」链上的关键程度、上下游连接广度和市场份额如何？",
+                        "应收应付周转天数、合同负债、客户及供应商集中度等结算与协同代理指标如何？",
                     ],
                     "as_of_date": today,
                     "depth": "scan" if self.offline else "standard",
@@ -234,9 +297,21 @@ class ResearchAgent:
                     "time_budget_seconds": max(
                         30, self.time_budget_seconds // max(1, len(enterprises))
                     ),
-                    "document_budget": 40 if self.offline else 80,
+                    "document_budget": 40 if self.offline else 200,
                     "output_template": "company_standard",
                     "force_refresh": False,
+                    "source_parameters": {
+                        "retrieval": {
+                            "aliases": aliases,
+                            "max_queries": 60,
+                            "enable_hyde": True,
+                            "max_age_days": 730,
+                            "news_max_age_days": 365,
+                            "risk_max_age_days": 365,
+                            "policy_max_age_days": 730,
+                            "annual_report_max_age_days": 730,
+                        }
+                    },
                 }
             )
         return tasks

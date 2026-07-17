@@ -22,6 +22,8 @@ class SourceSettings:
     requests_per_minute: int = 12
     allow_scraping: bool = False
     allowed_hosts: tuple[str, ...] = ()
+    max_documents: int = 5
+    max_queries: int = 12
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,23 @@ class Settings:
         default_qwen_path = (
             "/v1/chat/completions" if qwen_api_style == "chat_completions" else "/responses"
         )
+        public_hosts = tuple(
+            host.strip().lower()
+            for host in os.getenv(
+                "PUBLIC_WEB_ALLOWED_HOSTS",
+                (
+                    "smic.com,sse.com.cn,cninfo.com.cn,csrc.gov.cn,gov.cn,miit.gov.cn,"
+                    "ndrc.gov.cn,samr.gov.cn,court.gov.cn,spp.gov.cn,cnipa.gov.cn,"
+                    "xinhuanet.com,people.com.cn,cctv.com,cs.com.cn,stcn.com,cnstock.com,"
+                    "yicai.com,21jingji.com,jiemian.com,cls.cn,caixin.com,eastmoney.com,"
+                    "dfcfw.com,10jqka.com.cn,sina.com.cn,163.com,qq.com,sohu.com,ifeng.com,"
+                    "xueqiu.com,zhihu.com,reuters.com,bloomberg.com,nikkei.com"
+                ),
+            ).split(",")
+            if host.strip()
+        )
+        public_crawling_approved = env_bool("PUBLIC_WEB_CRAWLING_APPROVED", False)
+        public_crawl_max = int(os.getenv("PUBLIC_WEB_CRAWL_MAX_DOCUMENTS", "8"))
         sources = {
             "mock": SourceSettings(enabled=env_bool("SOURCE_MOCK_ENABLED", False)),
             "local_server": SourceSettings(
@@ -133,12 +152,41 @@ class Settings:
                 token=os.getenv("BRAVE_SEARCH_API_KEY"),
                 requests_per_minute=int(os.getenv("BRAVE_SEARCH_RPM", "6")),
                 timeout_seconds=float(os.getenv("BRAVE_SEARCH_TIMEOUT_SECONDS", "20")),
+                allow_scraping=public_crawling_approved,
+                allowed_hosts=public_hosts,
+                max_documents=public_crawl_max,
+                max_queries=int(os.getenv("BRAVE_SEARCH_MAX_QUERIES", "24")),
             ),
             "tavily_search": SourceSettings(
                 enabled=env_bool("SOURCE_TAVILY_SEARCH_ENABLED", True),
                 token=os.getenv("TAVILY_API_KEY"),
                 requests_per_minute=int(os.getenv("TAVILY_SEARCH_RPM", "6")),
                 timeout_seconds=float(os.getenv("TAVILY_SEARCH_TIMEOUT_SECONDS", "20")),
+                allow_scraping=public_crawling_approved,
+                allowed_hosts=public_hosts,
+                max_documents=public_crawl_max,
+                max_queries=int(os.getenv("TAVILY_SEARCH_MAX_QUERIES", "24")),
+            ),
+            "baidu_search": SourceSettings(
+                enabled=env_bool("SOURCE_BAIDU_SEARCH_ENABLED", True),
+                token=os.getenv("BAIDU_AI_SEARCH_API_KEY") or os.getenv("BAIDU_SEARCH_API_KEY"),
+                base_url=os.getenv("BAIDU_SEARCH_BASE_URL", "https://qianfan.baidubce.com"),
+                market_path=os.getenv("BAIDU_SEARCH_API_PATH", "/v2/ai_search/web_search"),
+                requests_per_minute=int(os.getenv("BAIDU_SEARCH_RPM", "12")),
+                timeout_seconds=float(os.getenv("BAIDU_SEARCH_TIMEOUT_SECONDS", "30")),
+                allow_scraping=public_crawling_approved,
+                allowed_hosts=public_hosts,
+                max_documents=public_crawl_max,
+                max_queries=int(os.getenv("BAIDU_SEARCH_MAX_QUERIES", "24")),
+            ),
+            "bing_news_rss": SourceSettings(
+                enabled=env_bool("SOURCE_BING_NEWS_RSS_ENABLED", True),
+                requests_per_minute=int(os.getenv("BING_NEWS_RSS_RPM", "3")),
+                timeout_seconds=float(os.getenv("BING_NEWS_RSS_TIMEOUT_SECONDS", "20")),
+                allow_scraping=public_crawling_approved,
+                allowed_hosts=public_hosts,
+                max_documents=public_crawl_max,
+                max_queries=int(os.getenv("BING_NEWS_RSS_MAX_QUERIES", "12")),
             ),
         }
         return cls(

@@ -41,6 +41,26 @@ _ENTERPRISE_HINTS: dict[str, list[str]] = {
     ],
 }
 
+_NON_ENTERPRISE_TERMS = {
+    "信息",
+    "基本信息",
+    "经营情况",
+    "新闻",
+    "新闻舆情",
+    "舆情",
+    "风险",
+    "产业链地位",
+    "财务数据",
+    "年报",
+    "法律法规",
+    "政策",
+    "专利",
+    "资质",
+    "分析",
+    "研究",
+    "报告",
+}
+
 
 class QuestionParser:
     """将自然语言问题解析为可调度的项目输入。"""
@@ -107,7 +127,7 @@ class QuestionParser:
 
         # 「企业A、企业B」粗提
         m = re.search(
-            r"(?:企业|公司|样本)[：:为是]?\s*([^\n。；;]{4,80})",
+            r"(?:企业|公司|样本)\s*[：:为是]\s*([^\n。；;]{2,80})",
             text,
         )
         if m:
@@ -115,7 +135,11 @@ class QuestionParser:
             stop = {"分层", "评价", "评估", "景气", "分析", "报告", "做", "进行"}
             for part in re.split(r"[、,，/与和及\s]+", chunk):
                 part = part.strip("「」\"'（）() ")
-                if part in stop or any(s in part for s in ("分层", "评价", "评估", "景气度")):
+                if (
+                    part in stop
+                    or part in _NON_ENTERPRISE_TERMS
+                    or any(s in part for s in ("分层", "评价", "评估", "景气度"))
+                ):
                     continue
                 if 2 <= len(part) <= 20 and part not in found:
                     found.append(part)
@@ -162,7 +186,13 @@ class QuestionParser:
         ents = data.get("sample_enterprises") or enterprises
         if not isinstance(ents, list):
             ents = enterprises
-        ents = [str(e).strip() for e in ents if str(e).strip()]
+        ents = [
+            str(e).strip()
+            for e in ents
+            if str(e).strip()
+            and str(e).strip() not in _NON_ENTERPRISE_TERMS
+            and str(e).strip() in question
+        ]
         sc = str(data.get("evaluation_scope") or scope)
         if sc not in {"full", "chain_only"}:
             sc = scope

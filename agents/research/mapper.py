@@ -33,6 +33,13 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     return {}
 
 
+def _number(value: Any) -> float | None:
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
 def map_packages_to_evidence(
     project: ProjectInput,
     packages: list[Any],
@@ -44,9 +51,11 @@ def map_packages_to_evidence(
     events: list[LitigationOrPenalty] = []
     reputation: list[str] = []
     raw_packages: list[dict[str, Any]] = []
+    evidence_index: list[dict[str, Any]] = []
 
     seen_ent: set[str] = set()
     seen_reg: set[str] = set()
+    seen_cost: set[str] = set()
 
     for pkg in packages:
         raw = _as_dict(pkg)
@@ -170,7 +179,133 @@ def map_packages_to_evidence(
             title = str(ed.get("title") or "")
             excerpt = str(ed.get("excerpt") or "")
             family = str(ed.get("source_family") or ed.get("source_id") or "")
-            if any(k in (title + excerpt + family).lower() for k in ("penalty", "处罚", "诉讼", "risk")):
+            metadata = ed.get("metadata") or {}
+            group = str(metadata.get("group") or "") if isinstance(metadata, dict) else ""
+            candidate_type = (
+                str(metadata.get("candidate_type") or "") if isinstance(metadata, dict) else ""
+            )
+            fulltext_verified = bool(
+                metadata.get("fulltext_verified") if isinstance(metadata, dict) else False
+            )
+            evidence_index.append(
+                {
+                    "evidence_id": str(ed.get("evidence_id") or ""),
+                    "subject": subject,
+                    "title": title,
+                    "url": ed.get("url"),
+                    "source": str(ed.get("source_name") or family),
+                    "source_grade": str(ed.get("source_grade") or ""),
+                    "published_at": ed.get("published_at"),
+                    "group": group,
+                    "candidate_type": candidate_type,
+                    "fulltext_verified": fulltext_verified,
+                    "excerpt": excerpt[:1000],
+                }
+            )
+
+            if group == "news_sentiment" and excerpt:
+                reputation.append(f"{subject}｜{title}：{excerpt[:350]}")
+
+            # AKShare 财务长表 → 原项目既有 CostItem，再由编排适配器注入企业指标。
+            rows = metadata.get("rows") if isinstance(metadata, dict) else None
+            if group == "financial" and subject and isinstance(rows, list):
+                annual_rows = [
+                    row
+                    for row in rows
+                    if isinstance(row, dict)
+                    and "年报" in str(row.get("report_name") or "")
+                    and "季报" not in str(row.get("report_name") or "")
+                ]
+                if annual_rows:
+                    latest_date = max(str(row.get("report_date") or "") for row in annual_rows)
+                    annual_rows = [
+                        row for row in annual_rows if str(row.get("report_date") or "") == latest_date
+                    ]
+                metric_map = {
+                    "operating_income_total": ("revenue", "CNY", 1.0),
+                    "parent_holder_net_profit": ("net_profit", "CNY", 1.0),
+                    "calculate_operating_income_total_yoy_growth_ratio": (
+                        "revenue_growth",
+                        "ratio",
+                        0.01,
+                    ),
+                    "sale_gross_margin": ("gross_margin", "ratio", 0.01),
+                    "assets_debt_ratio": ("debt_ratio", "ratio", 0.01),
+                }
+                for row in annual_rows:
+                    source_name = str(row.get("metric_name") or "")
+                    mapping = metric_map.get(source_name)
+                    raw_value = _number(row.get("value"))
+                    if mapping is None or raw_value is None:
+                        continue
+                    metric, unit, scale = mapping
+                    value = raw_value * scale
+                    item_id = f"{subject}:{metric}:{latest_date}"
+                    if item_id in seen_cost:
+                        continue
+                    seen_cost.add(item_id)
+                    cost_data.append(
+                        CostItem(
+                            item_id=item_id,
+                            entity=subject,
+                            metric=metric,
+                            value=value,
+                            unit=unit,
+                            period=str(row.get("report_name") or latest_date),
+                            source=str(ed.get("source_name") or ed.get("source_id") or "AKShare"),
+                            notes=f"evidence_id={ed.get('evidence_id') or ''}",
+                        )
+                    )
+                    if metric == "debt_ratio":
+                        solvency_id = f"{subject}:solvency:{latest_date}"
+                        if solvency_id not in seen_cost:
+                            seen_cost.add(solvency_id)
+                            cost_data.append(
+                                CostItem(
+                                    item_id=solvency_id,
+                                    entity=subject,
+                                    metric="solvency",
+                                    value=max(0.0, min(1.0, 1.0 - value)),
+                                    unit="ratio",
+                                    period=str(row.get("report_name") or latest_date),
+                                    source=str(ed.get("source_name") or ed.get("source_id") or "AKShare"),
+                                    notes=f"由 1-资产负债率计算；evidence_id={ed.get('evidence_id') or ''}",
+                                )
+                            )
+
+            if group == "policy" and fulltext_verified and title:
+                reg_id = str(ed.get("evidence_id") or title)
+                if reg_id not in seen_reg:
+                    seen_reg.add(reg_id)
+                    regulations.append(
+                        RegulationItem(
+                            reg_id=reg_id,
+                            title=title,
+                            jurisdiction="",
+                            summary=excerpt[:500],
+                            effective_date=str(ed.get("published_at") or ""),
+                            source=str(ed.get("url") or ed.get("source_name") or family),
+                            related_segments=[project.industry_chain],
+                        )
+                    )
+
+            risk_text = (title + " " + excerpt + " " + family).lower()
+            risk_terms = (
+                "penalty",
+                "处罚",
+                "诉讼",
+                "risk",
+                "问询",
+                "制裁",
+                "出口管制",
+                "被执行",
+                "仲裁",
+                "事故",
+                "违约",
+                "数据安全",
+            )
+            reliable_risk = fulltext_verified or str(ed.get("source_grade") or "") in {"S", "A"}
+            if reliable_risk and any(k in risk_text for k in risk_terms):
                 entity = subject or project.industry_chain
                 events.append(
                     LitigationOrPenalty(
@@ -215,13 +350,21 @@ def map_packages_to_evidence(
         subject = str(identity.get("subject") or "")
         status = str(pkg.get("task_status") or "")
         evidence_n = len(pkg.get("evidence") or [])
+        coverage = pkg.get("source_coverage") or {}
+        completed = set(coverage.get("completed_groups") or []) if isinstance(coverage, dict) else set()
+        usable_core = completed & {
+            "business_registry",
+            "financial",
+            "market",
+            "broker_report",
+        }
         if (
             subject
             and subject != project.industry_chain
-            and (status in {"failed", "partial", "empty"} or evidence_n == 0)
+            and (status in {"failed", "empty"} or evidence_n == 0 or not usable_core)
             and subject not in missing_research
         ):
-            # 有包但无可用证据 → 同样视为数据不足
+            # partial 仅代表仍有缺口；已有可用核心经营资料时不能把整家企业判为无数据。
             missing_research.append(subject)
 
     return EvidencePack(
@@ -236,7 +379,8 @@ def map_packages_to_evidence(
             "source": "agents.research",
             "research_package_count": len(packages),
             "research_packages": raw_packages,
-            "reputation_briefs": reputation[:10],
+            "reputation_briefs": reputation[:30],
+            "research_evidence_index": evidence_index[:500],
             "insufficient_data_enterprises": sorted(set(missing_research)),
             "industry_chain_scoring": [
                 p.get("industry_chain_scoring")
@@ -252,6 +396,14 @@ def map_packages_to_evidence(
                 p.get("retrieval_report")
                 for p in raw_packages
                 if isinstance(p, dict) and p.get("retrieval_report")
+            ],
+            "primary_output": "research_information_and_evidence",
+            "information_coverage": [
+                (p.get("retrieval_report") or {}).get("information_coverage")
+                for p in raw_packages
+                if isinstance(p, dict)
+                and isinstance(p.get("retrieval_report"), dict)
+                and (p.get("retrieval_report") or {}).get("information_coverage")
             ],
         },
     )

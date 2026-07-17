@@ -60,7 +60,7 @@ python orchestrator.py --question "新能源汽车产业链分析"
 示例：
 
 ```bash
-python orchestrator.py --question "请评估半导体产业链景气度，并对中芯国际、北方华创做企业分层"
+python orchestrator.py --question "请研究半导体产业链，并分析中芯国际的企业信息、经营情况、新闻舆情、风险及产业链地位"
 python orchestrator.py -q "新能源车产业链景气如何？" --no-llm
 ```
 
@@ -72,6 +72,9 @@ python orchestrator.py -q "新能源车产业链景气如何？" --no-llm
 - `result.json` — 完整结果
 - `plan.json` — 路由计划
 - `evidence_pack.json` — 行研证据包
+- `research_materials/industry_semiconductor.md|json` — 半导体产业信息与证据，不含业务评分
+- `research_materials/company_smic.md|json` — 中芯国际企业信息与证据，不含业务评分
+- `research_materials/manifest.json` — 材料范围、时效窗口、完备度和待补证项
 - `risk_annotations.json` — 风险审计结论
 - `prosperity_scores.json` — 景气度建模结果
 
@@ -105,4 +108,8 @@ question
 
 其中 `realtime: true` 为实时动态数据源（如国家统计局实时 API、上海有色网价格接口）。
 
-行研内核（`cmb-research-agent`）已升级为 **v2-retrieval**：检索规划/清洗、Brave/Tavily 搜索发现、产业链指标审计与多 Agent 评分；仍保留本地 `/data` 优先与 `network_tier` 分层路由。
+行研内核（`cmb-research-agent`）已升级为 **v2-retrieval**：保留原有检索顺序，并增加查询改写、同义词、后退搜索、HyDE、产业六维和企业穿透检索。搜索结果按查询策略均衡取样，再按一致性、时效性、权威性和相关性清洗；搜索摘要只算发现线索，结构化接口或成功抓取全文才算已验证材料。
+
+企业新闻与风险事件默认使用最近 12 个月，企业财务、年报、研报及行业经营材料默认使用最近 24 个月；长期有效法规允许保留，但必须注明生效日期。没有行内结算权限时，只输出应收应付、周转天数、合同负债等公开代理指标，不推断真实结算流水。
+
+正式全网检索建议配置百度 AI 搜索、Brave 或 Tavily。百度 AI 搜索使用官方 `POST /v2/ai_search/web_search` 接口，配置 `BAIDU_AI_SEARCH_API_KEY` 后即可参与外网层检索；Bing News RSS 只是无账号、无 SLA 的低优先级新闻发现源，不能替代正式网页搜索 API。

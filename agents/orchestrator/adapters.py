@@ -176,6 +176,35 @@ def build_evaluation_inputs(
             enterprises=ents,
         )
 
+    # 将行研已核验的企业财务指标注入原有 CorporateMetrics，不改变公共 Schema。
+    financial_by_entity: dict[str, dict[str, float]] = {}
+    for item in evidence.cost_data or []:
+        if item.value is None or not item.entity:
+            continue
+        financial_by_entity.setdefault(item.entity, {})[item.metric] = float(item.value)
+    if financial_by_entity and corporate.enterprises:
+        enriched: list[CorporateMetrics] = []
+        for ent in corporate.enterprises:
+            metrics = financial_by_entity.get(ent.name, {})
+            if not metrics:
+                enriched.append(ent)
+                continue
+            updates: dict[str, Any] = {}
+            for source_metric, target_field in (
+                ("revenue_growth", "revenue_growth"),
+                ("gross_margin", "gross_margin"),
+                ("solvency", "solvency"),
+            ):
+                if source_metric in metrics:
+                    updates[target_field] = metrics[source_metric]
+            extras = dict(ent.extras or {})
+            extras["financial_metrics_from_research"] = sorted(metrics)
+            if updates:
+                extras["insufficient_data"] = False
+            updates["extras"] = extras
+            enriched.append(ent.model_copy(update=updates))
+        corporate = corporate.model_copy(update={"enterprises": enriched})
+
     # 风险权重注入到已有企业
     if risk is not None and corporate.enterprises:
         try:

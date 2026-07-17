@@ -16,6 +16,7 @@ from schemas.project import AgentName, ProjectInput, RouterOutput, TaskStatus
 from schemas.risk import EvidencePack, RiskAuditOutput
 
 from .adapters import ReportAdapter, build_evaluation_inputs
+from .material_exporter import export_research_materials
 from .question_parser import QuestionParser
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -375,6 +376,7 @@ class OrchestratorAgent:
                 encoding="utf-8",
             )
             paths["evidence_pack"] = p
+            paths.update(export_research_materials(evidence, run_dir))
 
         if risk is not None:
             p = run_dir / "risk_annotations.json"
