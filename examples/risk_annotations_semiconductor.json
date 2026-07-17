@@ -1,0 +1,68 @@
+{
+  "project_id": "proj_semiconductor_001",
+  "industry_chain": "半导体",
+  "annotations": [
+    {
+      "annotation_id": "risk_001",
+      "target": "韦尔股份",
+      "target_type": "enterprise",
+      "risk_type": "compliance",
+      "risk_level": "medium",
+      "score": 45.0,
+      "weight_suggestion": 0.9,
+      "action": "watch",
+      "summary": "就子公司并购与商誉事项收到监管问询并已公开回复。",
+      "evidence_refs": [
+        "evt_will_inquiry"
+      ],
+      "applicable_regulations": [],
+      "confidence": 0.75
+    },
+    {
+      "annotation_id": "risk_002",
+      "target": "中芯国际",
+      "target_type": "enterprise",
+      "risk_type": "cost_anomaly",
+      "risk_level": "medium",
+      "score": 45.0,
+      "weight_suggestion": 0.9,
+      "action": "watch",
+      "summary": "中芯国际 的「毛利率」相对基准异常（值=16.5，基准=28.0）",
+      "evidence_refs": [
+        "cost_smic_gross"
+      ],
+      "applicable_regulations": [],
+      "confidence": 0.65
+    },
+    {
+      "annotation_id": "risk_003",
+      "target": "北方华创",
+      "target_type": "enterprise",
+      "risk_type": "compliance",
+      "risk_level": "low",
+      "score": 20.0,
+      "weight_suggestion": 1.0,
+      "action": "none",
+      "summary": "「北方华创」需持续符合链上适用法规：出口管制相关合规要求（半导体设备与技术）、网络安全法及关键数据安全要求",
+      "evidence_refs": [
+        "reg_export_control",
+        "reg_cyber_security"
+      ],
+      "applicable_regulations": [
+        "出口管制相关合规要求（半导体设备与技术）",
+        "网络安全法及关键数据安全要求"
+      ],
+      "confidence": 0.6
+    }
+  ],
+  "chain_risk_score": 41.67,
+  "enterprise_scores": {
+    "韦尔股份": 45.0,
+    "中芯国际": 45.0,
+    "北方华创": 20.0
+  },
+  "gaps": [],
+  "summary": "「半导体」风险审计完成：共 3 条标注，其中高/重大风险 0 条；整链风险分 41.67；缺口 0 项。 可供建模作为风险维度输入。",
+  "model_ready": true,
+  "audited_at": "2026-07-17T19:57:28.240157"
+}

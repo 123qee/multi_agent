@@ -1,0 +1,87 @@
+{
+  "project_id": "proj_semiconductor_001",
+  "industry_chain": "半导体",
+  "sample_enterprises": ["中芯国际", "韦尔股份", "北方华创"],
+  "regulations": [
+    {
+      "reg_id": "reg_export_control",
+      "title": "出口管制相关合规要求（半导体设备与技术）",
+      "jurisdiction": "CN/US",
+      "summary": "先进制程设备、EDA与部分原材料受出口管制与许可管理。",
+      "related_segments": ["制造", "设备", "设计"],
+      "source": "公开政策汇编"
+    },
+    {
+      "reg_id": "reg_cyber_security",
+      "title": "网络安全法及关键数据安全要求",
+      "jurisdiction": "CN",
+      "summary": "关键信息基础设施与数据出境需满足合规评估要求。",
+      "related_segments": ["设计", "制造"],
+      "source": "法规库"
+    }
+  ],
+  "enterprises": [
+    {
+      "enterprise_id": "ent_smic",
+      "name": "中芯国际",
+      "industry_chains": ["半导体"],
+      "chain_segments": ["制造"],
+      "role": "龙头"
+    },
+    {
+      "enterprise_id": "ent_will",
+      "name": "韦尔股份",
+      "industry_chains": ["半导体"],
+      "chain_segments": ["设计"],
+      "role": "腰部"
+    },
+    {
+      "enterprise_id": "ent_naura",
+      "name": "北方华创",
+      "industry_chains": ["半导体"],
+      "chain_segments": ["设备"],
+      "role": "关键配套"
+    }
+  ],
+  "cost_data": [
+    {
+      "item_id": "cost_smic_gross",
+      "entity": "中芯国际",
+      "metric": "毛利率",
+      "value": 16.5,
+      "unit": "%",
+      "period": "2024H1",
+      "benchmark": 28.0,
+      "source": "公开财报摘要",
+      "notes": "相对同业基准偏低"
+    },
+    {
+      "item_id": "cost_naura_rd",
+      "entity": "北方华创",
+      "metric": "研发费用率",
+      "value": 18.0,
+      "unit": "%",
+      "period": "2024",
+      "benchmark": 16.0,
+      "source": "公开财报摘要"
+    }
+  ],
+  "litigation_penalties": [
+    {
+      "event_id": "evt_will_inquiry",
+      "entity": "韦尔股份",
+      "event_type": "inquiry",
+      "title": "监管问询（信息披露相关）",
+      "date": "2024-11-02",
+      "severity_hint": "medium",
+      "status": "已回复",
+      "source": "交易所公告",
+      "summary": "就子公司并购与商誉事项收到监管问询并已公开回复。"
+    }
+  ],
+  "extras": {
+    "reputation_briefs": [
+      "半导体设备进口许可周期拉长，供应链交期不确定性上升。"
+    ]
+  }
+}
