@@ -110,6 +110,8 @@ $env:AKSHARE_SCRAPING_APPROVED='true'
 
 OpenBB、XTick和QuantDash不猜测业务端点。必须明确配置`BASE_URL`和`MARKET_PATH`，其中实验性来源强制要求HTTPS。不同供应商的响应字段仍需在对应适配器内完成映射，不能把原始payload直接当作统一事实。
 
+本仓库由项目协作者明确批准受控正文与政策抓取，因此默认配置为开启；HTTPS、域名白名单、robots、低频率和文档上限仍不可绕过。设置`PUBLIC_WEB_CRAWLING_APPROVED=false`或`POLICY_CRAWLING_APPROVED=false`可以随时关闭。`RESEARCH_TIME_BUDGET_SECONDS`默认600秒，预算耗尽后不再发起新来源或新关键词请求。
+
 国家统计局来源通过任务中的`source_parameters.nbs`传递指标参数。由于没有检索到官方面向开发者的稳定API契约，系统只访问配置的官方域名和路径，不内置或猜测隐藏参数。SMM需要在开通产品后配置`SMM_API_TOKEN`和供应商提供的`SMM_API_PATH`。
 
 ## 6. 统一目录和父Agent调用

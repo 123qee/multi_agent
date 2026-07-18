@@ -30,6 +30,7 @@ class ApiClientConfig:
     # Search endpoints often use POST for a read-only query. Keep this opt-in so
     # transactional POST APIs are never retried implicitly.
     retry_post_on_transport_error: bool = False
+    retry_rate_limit: bool = True
 
     def __post_init__(self) -> None:
         parsed = urllib.parse.urlparse(self.base_url)
@@ -116,7 +117,10 @@ class ApiClient:
                         elapsed_ms=int((time.monotonic() - started) * 1000),
                     )
             except urllib.error.HTTPError as exc:
-                retryable = exc.code == 429 or 500 <= exc.code < 600
+                retryable = (
+                    (exc.code == 429 and self.config.retry_rate_limit)
+                    or 500 <= exc.code < 600
+                )
                 last_error = ApiClientError(
                     f"API HTTP {exc.code}", status_code=exc.code, retryable=retryable
                 )
@@ -185,7 +189,10 @@ class ApiClient:
                         elapsed_ms=int((time.monotonic() - started) * 1000),
                     )
             except urllib.error.HTTPError as exc:
-                retryable = exc.code == 429 or 500 <= exc.code < 600
+                retryable = (
+                    (exc.code == 429 and self.config.retry_rate_limit)
+                    or 500 <= exc.code < 600
+                )
                 last_error = ApiClientError(
                     f"API HTTP {exc.code}", status_code=exc.code, retryable=retryable
                 )

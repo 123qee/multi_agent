@@ -134,6 +134,10 @@ class QueryPlanner:
         """广域网页召回；不限定单一站点，原有垂直搜索仍先执行。"""
         subject = task.subject
         current_year = task.as_of_date[:4]
+        retrieval = task.source_parameters.get("retrieval", {})
+        industry_keywords = retrieval.get("industry_keywords", {})
+        if not isinstance(industry_keywords, dict):
+            industry_keywords = {}
         queries = [
             {
                 "strategy": "company_official",
@@ -181,11 +185,11 @@ class QueryPlanner:
                 [
                     {
                         "strategy": "company_chain_position",
-                        "query": f'"{subject}" 产业链地位 上游供应商 下游客户 晶圆代工 市场份额 {current_year}',
+                        "query": f'"{subject}" 产业链地位 所在环节 上游供应商 下游客户 市场份额 {current_year}',
                     },
                     {
                         "strategy": "company_operating",
-                        "query": f'"{subject}" 产能利用率 晶圆出货 订单 资本开支 毛利率 营收增长 {current_year}',
+                        "query": f'"{subject}" 产能利用率 产量 销量 出货 订单 资本开支 毛利率 营收增长 {current_year}',
                     },
                     {
                         "strategy": "company_settlement_proxy",
@@ -197,7 +201,7 @@ class QueryPlanner:
                     },
                     {
                         "strategy": "company_bottleneck",
-                        "query": f'"{subject}" 出口管制 制裁 关键设备 光刻机 EDA 供应链中断 {current_year}',
+                        "query": f'"{subject}" 出口管制 制裁 关键资源 核心技术 单一来源 供应链中断 {current_year}',
                     },
                     {
                         "strategy": "annual_report",
@@ -222,27 +226,27 @@ class QueryPlanner:
                     },
                     {
                         "strategy": "chain_stage_material",
-                        "query": f'"{subject}" 上游材料 硅片 光刻胶 特气 靶材 价格 产能 库存 {current_year}',
+                        "query": f'"{subject}" 上游资源 材料 {industry_keywords.get("materials", "原材料")} 价格 产能 库存 {current_year}',
                     },
                     {
                         "strategy": "chain_stage_equipment",
-                        "query": f'"{subject}" 上游设备 光刻 刻蚀 薄膜沉积 国产化 交付周期 {current_year}',
+                        "query": f'"{subject}" 上游设备 {industry_keywords.get("equipment", "核心设备")} 国产化 交付周期 {current_year}',
                     },
                     {
                         "strategy": "chain_stage_manufacturing",
-                        "query": f'"{subject}" 芯片设计 晶圆制造 产能利用率 订单 报价 {current_year}',
+                        "query": f'"{subject}" 中游制造 {industry_keywords.get("manufacturing", "生产制造")} 产能利用率 订单 报价 {current_year}',
                     },
                     {
                         "strategy": "chain_stage_downstream",
-                        "query": f'"{subject}" 封装测试 消费电子 汽车 工业 AI 需求 出货 库存 {current_year}',
+                        "query": f'"{subject}" 下游应用 {industry_keywords.get("downstream", "终端需求")} 需求 出货 库存 {current_year}',
                     },
                     {
                         "strategy": "industry_transmission",
-                        "query": f'"{subject}" 价格传导 数量传导 晶圆报价 出货量 设备交付周期 结算账期 应收账款周转天数 {current_year}',
+                        "query": f'"{subject}" 上中下游 价格传导 数量传导 报价 出货量 交付周期 结算账期 应收账款周转天数 {current_year}',
                     },
                     {
                         "strategy": "industry_value_distribution",
-                        "query": f'"{subject}" 材料 设备 设计 制造 封测 毛利率 净利率 ROE 利润分布 {current_year}',
+                        "query": f'"{subject}" 上游 中游 下游 毛利率 净利率 ROE 利润分布 价值分配 {current_year}',
                     },
                     {
                         "strategy": "industry_supply_demand",
@@ -254,15 +258,14 @@ class QueryPlanner:
                     },
                     {
                         "strategy": "industry_bottleneck",
-                        "query": f'"{subject}" 卡脖子 光刻机 EDA IP 特种材料 出口管制 断链风险 {current_year}',
+                        "query": f'"{subject}" 卡脖子 {industry_keywords.get("bottleneck", "关键资源 核心技术 单一来源")} 出口管制 断链风险 {current_year}',
                     },
                     {
                         "strategy": "industry_external_environment",
-                        "query": f'"{subject}" 工信部 发改委 财政部 税收 补贴 监管 政策 出口管制 制裁 {current_year}',
+                        "query": f'"{subject}" 工信部 发改委 财政部 {industry_keywords.get("policy", "税收 补贴 监管 政策")} 外部冲击 {current_year}',
                     },
                 ]
             )
-            retrieval = task.source_parameters.get("retrieval", {})
             leaders = retrieval.get("chain_leaders", [])
             for leader in [str(item).strip() for item in leaders if str(item).strip()][:12]:
                 queries.append(
