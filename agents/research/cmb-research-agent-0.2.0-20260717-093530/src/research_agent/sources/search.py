@@ -344,8 +344,10 @@ class SearchApiSource(DataSource):
             ApiClientConfig(
                 base_url=base,
                 timeout_seconds=timeout_seconds,
+                max_retries=2,
                 default_headers=header,
                 require_https=True,
+                retry_post_on_transport_error=True,
             )
         )
         self.builder = _EvidenceBuilder(
@@ -378,12 +380,14 @@ class SearchApiSource(DataSource):
         self.builder.start_batch()
         buckets: list[tuple[dict[str, str], list[dict[str, Any]]]] = []
         failures = 0
+        last_error: str | None = None
         per_query = max(1, min(10, query.limit // max(1, len(plans))))
         for plan in plans:
             try:
                 rows = self._search(plan, per_query)
-            except ApiClientError:
+            except ApiClientError as exc:
                 failures += 1
+                last_error = str(exc)
                 continue
             buckets.append((plan, rows))
         evidence = _build_stratified_evidence(
@@ -396,7 +400,10 @@ class SearchApiSource(DataSource):
             return SourceResult(
                 self.profile.source_id,
                 Availability.TEMPORARILY_UNAVAILABLE,
-                error=f"all {failures} search calls failed",
+                error=(
+                    f"all {failures} search calls failed"
+                    + (f"; last_error={last_error}" if last_error else "")
+                ),
             )
         return SourceResult(
             self.profile.source_id,
@@ -588,6 +595,7 @@ class BingNewsRssSource(DataSource):
         self.builder.start_batch()
         buckets: list[tuple[dict[str, str], list[dict[str, Any]]]] = []
         failures = 0
+        last_error: str | None = None
         for plan in plans[: self.max_queries]:
             endpoint = "/news/search"
             rss_query = _bing_news_query(plan, query.task.subject)
@@ -597,8 +605,11 @@ class BingNewsRssSource(DataSource):
                     params={"q": rss_query, "format": "rss", "setlang": "zh-cn"},
                 )
                 rows = self._parse_rss(str(response.data))
-            except (ApiClientError, ET.ParseError):
+            except (ApiClientError, ET.ParseError) as exc:
                 failures += 1
+                last_error = (
+                    str(exc) if isinstance(exc, ApiClientError) else type(exc).__name__
+                )
                 continue
             active_plan = {
                 **plan,
@@ -617,7 +628,10 @@ class BingNewsRssSource(DataSource):
             return SourceResult(
                 "bing_news_rss",
                 Availability.TEMPORARILY_UNAVAILABLE,
-                error=f"all {failures} RSS queries failed",
+                error=(
+                    f"all {failures} keyword RSS queries failed"
+                    + (f"; last_error={last_error}" if last_error else "")
+                ),
             )
         return SourceResult(
             "bing_news_rss",

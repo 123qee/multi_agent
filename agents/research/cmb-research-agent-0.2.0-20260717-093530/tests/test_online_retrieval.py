@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import ssl
 import unittest
+import urllib.error
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from research_agent.config import Settings
 from research_agent.retrieval import QueryPlanner
 from research_agent.schemas import Availability, Evidence, ResearchTask, SourceGrade
-from research_agent.sources import build_default_registry
-from research_agent.sources.base import SourceProfile
+from research_agent.sources import SourceRegistry, build_default_registry
+from research_agent.sources.base import DataQuery, DataSource, SourceProfile
 from research_agent.sources.search import (
     BingNewsRssSource,
     _bing_news_query,
@@ -23,6 +26,7 @@ from research_agent.sources.python_libs import (
     _rows_from_frame,
 )
 from research_agent.sources.base import SourceResult
+from research_agent.tools.api_client import ApiClient, ApiClientConfig, ApiClientError
 from research_agent.workflow import ResearchWorkflow
 from agents.orchestrator.adapters import build_evaluation_inputs
 from agents.orchestrator.material_exporter import export_research_materials
@@ -228,6 +232,135 @@ class OnlineRetrievalTests(unittest.TestCase):
         self.assertEqual(tiers["openbb"], 1)
         self.assertEqual(tiers["baidu_search"], 2)
         self.assertEqual(tiers["bing_news_rss"], 2)
+
+    def test_ssl_eof_is_retried_and_normalized_for_search_post(self) -> None:
+        client = ApiClient(
+            ApiClientConfig(
+                base_url="https://example.com",
+                max_retries=2,
+                backoff_seconds=0,
+                retry_post_on_transport_error=True,
+            )
+        )
+        eof = ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING")
+        with patch("urllib.request.urlopen", side_effect=eof) as mocked:
+            with self.assertRaises(ApiClientError) as caught:
+                client.post_json("/search", payload={"query": "比亚迪 新闻"})
+        self.assertEqual(mocked.call_count, 3)
+        self.assertTrue(caught.exception.retryable)
+        self.assertIn("SSLEOFError", str(caught.exception))
+
+    def test_urlerror_preserves_nested_ssl_error_type(self) -> None:
+        wrapped = urllib.error.URLError(
+            ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING")
+        )
+        self.assertEqual(ApiClient._network_error_type(wrapped), "SSLEOFError")
+
+    def test_provider_ssl_failure_does_not_block_keyword_fallback(self) -> None:
+        class FailingBaidu(DataSource):
+            profile = SourceProfile(
+                source_id="baidu_search",
+                display_name="百度AI搜索",
+                groups=frozenset({"market", "news_sentiment"}),
+                grade=SourceGrade.B,
+                professionalism=75,
+                stability=82,
+                completeness=88,
+                requires_account=True,
+                scraping_based=False,
+                network_tier=2,
+            )
+
+            def health(self) -> Availability:
+                return Availability.AVAILABLE
+
+            def fetch(self, query: DataQuery) -> SourceResult:
+                raise ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING")
+
+        class KeywordFallback(DataSource):
+            profile = SourceProfile(
+                source_id="bing_news_rss",
+                display_name="Bing News RSS",
+                groups=frozenset({"market", "news_sentiment"}),
+                grade=SourceGrade.C,
+                professionalism=62,
+                stability=55,
+                completeness=65,
+                requires_account=False,
+                scraping_based=False,
+                network_tier=2,
+            )
+
+            def health(self) -> Availability:
+                return Availability.AVAILABLE
+
+            def fetch(self, query: DataQuery) -> SourceResult:
+                subject = query.task.subject
+                return SourceResult(
+                    self.profile.source_id,
+                    Availability.AVAILABLE,
+                    evidence=[
+                        Evidence(
+                            evidence_id=f"ev-{subject}",
+                            source_id=self.profile.source_id,
+                            source_name=self.profile.display_name,
+                            source_grade=SourceGrade.C,
+                            source_family="search",
+                            title=f"{subject}关键词搜索结果",
+                            url="https://example.com/news",
+                            published_at="2026-07-18",
+                            retrieved_at="2026-07-18T00:00:00+00:00",
+                            excerpt=f"{subject}在线新闻材料",
+                            metadata={"group": "news_sentiment"},
+                        )
+                    ],
+                )
+
+        for subject, subject_type in (
+            ("新能源汽车", "industry"),
+            ("比亚迪", "company"),
+            ("宁德时代", "company"),
+        ):
+            with self.subTest(subject=subject):
+                task = ResearchTask.from_dict(
+                    {
+                        "task_id": f"test-{subject}",
+                        "request_id": f"request-{subject}",
+                        "subject_type": subject_type,
+                        "subject": subject,
+                        "research_questions": [f"{subject}近期新闻和经营情况如何？"],
+                        "as_of_date": "2026-07-18",
+                        "allowed_source_groups": ["market", "news_sentiment"],
+                    }
+                )
+                query = DataQuery(
+                    task=task,
+                    groups=frozenset({"market", "news_sentiment"}),
+                    search_queries=(
+                        {"strategy": "exact", "query": f'"{subject}" 新闻'},
+                    ),
+                )
+                registry = SourceRegistry()
+                registry.register(FailingBaidu())
+                registry.register(KeywordFallback())
+                results = [
+                    registry.execute(source, query)
+                    for source in registry.select(query)
+                ]
+                by_source = {item.source_id: item for item in results}
+                self.assertEqual(
+                    by_source["baidu_search"].status,
+                    Availability.TEMPORARILY_UNAVAILABLE,
+                )
+                self.assertIn("SSLEOFError", by_source["baidu_search"].error or "")
+                self.assertEqual(
+                    by_source["bing_news_rss"].status,
+                    Availability.AVAILABLE,
+                )
+                self.assertEqual(
+                    by_source["bing_news_rss"].evidence[0].title,
+                    f"{subject}关键词搜索结果",
+                )
 
     def test_search_snippet_is_discovery_not_validated_coverage(self) -> None:
         lead = Evidence(
