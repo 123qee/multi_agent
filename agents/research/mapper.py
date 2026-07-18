@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from schemas.project import ProjectInput
@@ -12,6 +13,32 @@ from schemas.risk import (
     LitigationOrPenalty,
     RegulationItem,
 )
+
+# 可直接注入 CorporateMetrics 的指标名
+_SCORABLE_COST_METRICS = frozenset(
+    {
+        "revenue_growth",
+        "gross_margin",
+        "solvency",
+        "asset_scale",
+        "rd_intensity",
+        "debt_ratio",
+    }
+)
+
+_AKSHARE_METRIC_MAP = {
+    "operating_income_total": ("revenue", "CNY", 1.0),
+    "parent_holder_net_profit": ("net_profit", "CNY", 1.0),
+    "calculate_operating_income_total_yoy_growth_ratio": (
+        "revenue_growth",
+        "ratio",
+        0.01,
+    ),
+    "sale_gross_margin": ("gross_margin", "ratio", 0.01),
+    "assets_debt_ratio": ("debt_ratio", "ratio", 0.01),
+    "total_assets": ("asset_scale", "CNY", 1.0),
+    "asset_total": ("asset_scale", "CNY", 1.0),
+}
 
 
 def _fv(value: Any) -> Any:
@@ -35,9 +62,154 @@ def _as_dict(obj: Any) -> dict[str, Any]:
 
 def _number(value: Any) -> float | None:
     try:
-        return float(str(value).replace(",", ""))
+        return float(str(value).replace(",", "").replace("%", "").strip())
     except (TypeError, ValueError):
         return None
+
+
+def _append_cost(
+    cost_data: list[CostItem],
+    seen_cost: set[str],
+    *,
+    subject: str,
+    metric: str,
+    value: float,
+    unit: str = "",
+    period: str = "",
+    source: str = "",
+    notes: str = "",
+) -> None:
+    item_id = f"{subject}:{metric}:{period or 'na'}"
+    if item_id in seen_cost:
+        return
+    # 同主体同指标仅保留首个（优先结构化）
+    bare = f"{subject}:{metric}"
+    if any(x.startswith(bare + ":") for x in seen_cost):
+        return
+    seen_cost.add(item_id)
+    cost_data.append(
+        CostItem(
+            item_id=item_id,
+            entity=subject,
+            metric=metric,
+            value=value,
+            unit=unit,
+            period=period,
+            source=source,
+            notes=notes,
+        )
+    )
+
+
+def _extract_financials_from_text(text: str) -> dict[str, float]:
+    """从财报新闻摘要中抽取可打分财务指标（结构化行缺失时的兜底）。"""
+    if not text or len(text) < 20:
+        return {}
+    out: dict[str, float] = {}
+
+    # 营收增速：窗口内不得夹杂「净利/利润」，避免把利润同比误当营收同比
+    growth_match = re.search(
+        r"营业总?收入(.{0,36}?)同比(?:增长|变动)?\s*([+-]?\d+(?:\.\d+)?)\s*%",
+        text,
+    )
+    if growth_match and not re.search(r"净利|利润", growth_match.group(1)):
+        val = _number(growth_match.group(2))
+        if val is not None:
+            out["revenue_growth"] = val / 100.0 if abs(val) > 1.0 else val
+    if "revenue_growth" not in out:
+        for pat in (
+            r"营收增速\s*([+-]?\d+(?:\.\d+)?)\s*%",
+            r"([+-]?\d+(?:\.\d+)?)\s*%的营收增速",
+            r"营收(?:收入)?同比(?:增长|变动)?\s*([+-]?\d+(?:\.\d+)?)\s*%",
+        ):
+            m = re.search(pat, text)
+            if not m:
+                continue
+            val = _number(m.group(1))
+            if val is None:
+                continue
+            out["revenue_growth"] = val / 100.0 if abs(val) > 1.0 else val
+            break
+
+    margin_m = re.search(r"毛利率\s*([+-]?\d+(?:\.\d+)?)\s*%", text)
+    if margin_m:
+        val = _number(margin_m.group(1))
+        if val is not None:
+            out["gross_margin"] = val / 100.0 if val > 1.0 else val
+
+    asset_m = re.search(r"总资产\s*([+-]?\d+(?:\.\d+)?)\s*亿", text)
+    if asset_m:
+        val = _number(asset_m.group(1))
+        if val is not None:
+            out["asset_scale"] = val * 1e8
+
+    debt_m = re.search(r"资产负债率[^。；\n]{0,12}?([+-]?\d+(?:\.\d+)?)\s*%", text)
+    if debt_m:
+        val = _number(debt_m.group(1))
+        if val is not None:
+            ratio = val / 100.0 if val > 1.0 else val
+            out["debt_ratio"] = ratio
+            out["solvency"] = max(0.0, min(1.0, 1.0 - ratio))
+
+    rd_m = re.search(
+        r"研发(?:投入|费用|支出)[^。；\n]{0,40}?占[^。；\n]{0,12}?"
+        r"(?:营收|收入|营业收入)?[^。；\n]{0,8}?([+-]?\d+(?:\.\d+)?)\s*%",
+        text,
+    )
+    if rd_m:
+        val = _number(rd_m.group(1))
+        if val is not None:
+            out["rd_intensity"] = val / 100.0 if val > 1.0 else val
+
+    return out
+
+
+def _text_extract_priority(title: str, excerpt: str) -> int:
+    """越高越优先：近年年报 > 年报 > 其它财务新闻。"""
+    blob = f"{title}\n{excerpt}"
+    score = 0
+    if "2025" in blob and ("年报" in blob or "年度报告" in blob):
+        score += 30
+    elif "年报" in blob or "年度报告" in blob:
+        score += 20
+    if "季报" in blob or "一季报" in blob or "三季报" in blob:
+        score -= 10
+    if "2024" in blob and "2025" not in blob:
+        score -= 5
+    return score
+
+
+def _rows_from_evidence_metadata(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = metadata.get("rows")
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    payload = metadata.get("payload")
+    if isinstance(payload, dict):
+        nested = payload.get("rows") or payload.get("data")
+        if isinstance(nested, list):
+            return [r for r in nested if isinstance(r, dict)]
+        if isinstance(nested, dict) and isinstance(nested.get("rows"), list):
+            return [r for r in nested["rows"] if isinstance(r, dict)]
+    return []
+
+
+def _select_financial_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """优先年报；无年报时退回最新一期。"""
+    annual = [
+        row
+        for row in rows
+        if "年报" in str(row.get("report_name") or "")
+        and "季报" not in str(row.get("report_name") or "")
+    ]
+    pool = annual or rows
+    if not pool:
+        return []
+    latest_date = max(str(row.get("report_date") or "") for row in pool)
+    if latest_date:
+        dated = [row for row in pool if str(row.get("report_date") or "") == latest_date]
+        if dated:
+            return dated
+    return pool
 
 
 def map_packages_to_evidence(
@@ -117,31 +289,42 @@ def map_packages_to_evidence(
                 )
             )
 
-        # 财务 → 成本/经营指标（供异常检测）
+        # 财务 → CostItem（异常检测 + 下游可打分注入）
         profile = raw.get("company_profile") or {}
         if isinstance(profile, dict) and subject:
-            for key in ("revenue_2025", "net_profit_2025", "total_assets_2025"):
-                if key not in profile:
+            profile_metric_aliases = (
+                ("revenue_2025", "revenue", "CNY"),
+                ("net_profit_2025", "net_profit", "CNY"),
+                ("total_assets_2025", "asset_scale", "CNY"),
+                ("total_assets", "asset_scale", "CNY"),
+                ("revenue_growth", "revenue_growth", "ratio"),
+                ("gross_margin", "gross_margin", "ratio"),
+                ("solvency", "solvency", "ratio"),
+                ("rd_intensity", "rd_intensity", "ratio"),
+                ("asset_scale", "asset_scale", "CNY"),
+            )
+            for src_key, metric, unit in profile_metric_aliases:
+                if src_key not in profile:
                     continue
-                val = _fv(profile.get(key))
-                if val is None:
+                val = _fv(profile.get(src_key))
+                num = _number(val)
+                if num is None:
                     continue
-                unit = None
-                field = profile.get(key)
-                if isinstance(field, dict):
-                    unit = field.get("unit")
-                elif hasattr(field, "unit"):
-                    unit = field.unit
-                cost_data.append(
-                    CostItem(
-                        item_id=f"{subject}:{key}",
-                        entity=subject,
-                        metric=key,
-                        value=float(val) if isinstance(val, (int, float)) else None,
-                        unit=str(unit or ""),
-                        period="2025",
-                        source="research_agent.company_profile",
-                    )
+                # 比率类：百分数归一
+                if metric in {"revenue_growth", "gross_margin", "rd_intensity", "solvency"}:
+                    if metric == "revenue_growth" and abs(num) > 1.0:
+                        num = num / 100.0
+                    elif metric != "revenue_growth" and num > 1.0:
+                        num = num / 100.0
+                _append_cost(
+                    cost_data,
+                    seen_cost,
+                    subject=subject,
+                    metric=metric,
+                    value=float(num),
+                    unit=unit,
+                    period="2025" if "2025" in src_key else "",
+                    source="research_agent.company_profile",
                 )
 
         # 风险计数 → 事件提示
@@ -174,6 +357,7 @@ def map_packages_to_evidence(
                 )
 
         # evidence 条目中带 risk/penalty 关键词的摘要
+        text_extract_candidates: list[tuple[int, str, str, str]] = []
         for ev in raw.get("evidence") or []:
             ed = _as_dict(ev) if not isinstance(ev, dict) else ev
             title = str(ed.get("title") or "")
@@ -206,72 +390,94 @@ def map_packages_to_evidence(
             if group == "news_sentiment" and excerpt:
                 reputation.append(f"{subject}｜{title}：{excerpt[:350]}")
 
-            # AKShare 财务长表 → 原项目既有 CostItem，再由编排适配器注入企业指标。
-            rows = metadata.get("rows") if isinstance(metadata, dict) else None
-            if group == "financial" and subject and isinstance(rows, list):
-                annual_rows = [
-                    row
-                    for row in rows
-                    if isinstance(row, dict)
-                    and "年报" in str(row.get("report_name") or "")
-                    and "季报" not in str(row.get("report_name") or "")
-                ]
-                if annual_rows:
-                    latest_date = max(str(row.get("report_date") or "") for row in annual_rows)
-                    annual_rows = [
-                        row for row in annual_rows if str(row.get("report_date") or "") == latest_date
-                    ]
-                metric_map = {
-                    "operating_income_total": ("revenue", "CNY", 1.0),
-                    "parent_holder_net_profit": ("net_profit", "CNY", 1.0),
-                    "calculate_operating_income_total_yoy_growth_ratio": (
-                        "revenue_growth",
-                        "ratio",
-                        0.01,
-                    ),
-                    "sale_gross_margin": ("gross_margin", "ratio", 0.01),
-                    "assets_debt_ratio": ("debt_ratio", "ratio", 0.01),
-                }
-                for row in annual_rows:
+            # 结构化财务长表 → CostItem → 编排适配器注入企业可打分字段
+            rows = (
+                _rows_from_evidence_metadata(metadata)
+                if isinstance(metadata, dict)
+                else []
+            )
+            if group == "financial" and subject and rows:
+                selected = _select_financial_rows(rows)
+                period_hint = ""
+                if selected:
+                    period_hint = str(
+                        selected[0].get("report_name")
+                        or selected[0].get("report_date")
+                        or ""
+                    )
+                for row in selected:
                     source_name = str(row.get("metric_name") or "")
-                    mapping = metric_map.get(source_name)
+                    mapping = _AKSHARE_METRIC_MAP.get(source_name)
                     raw_value = _number(row.get("value"))
                     if mapping is None or raw_value is None:
                         continue
                     metric, unit, scale = mapping
                     value = raw_value * scale
-                    item_id = f"{subject}:{metric}:{latest_date}"
-                    if item_id in seen_cost:
-                        continue
-                    seen_cost.add(item_id)
-                    cost_data.append(
-                        CostItem(
-                            item_id=item_id,
-                            entity=subject,
-                            metric=metric,
-                            value=value,
-                            unit=unit,
-                            period=str(row.get("report_name") or latest_date),
-                            source=str(ed.get("source_name") or ed.get("source_id") or "AKShare"),
-                            notes=f"evidence_id={ed.get('evidence_id') or ''}",
-                        )
+                    _append_cost(
+                        cost_data,
+                        seen_cost,
+                        subject=subject,
+                        metric=metric,
+                        value=value,
+                        unit=unit,
+                        period=period_hint,
+                        source=str(
+                            ed.get("source_name") or ed.get("source_id") or "AKShare"
+                        ),
+                        notes=f"evidence_id={ed.get('evidence_id') or ''}",
                     )
                     if metric == "debt_ratio":
-                        solvency_id = f"{subject}:solvency:{latest_date}"
-                        if solvency_id not in seen_cost:
-                            seen_cost.add(solvency_id)
-                            cost_data.append(
-                                CostItem(
-                                    item_id=solvency_id,
-                                    entity=subject,
-                                    metric="solvency",
-                                    value=max(0.0, min(1.0, 1.0 - value)),
-                                    unit="ratio",
-                                    period=str(row.get("report_name") or latest_date),
-                                    source=str(ed.get("source_name") or ed.get("source_id") or "AKShare"),
-                                    notes=f"由 1-资产负债率计算；evidence_id={ed.get('evidence_id') or ''}",
-                                )
-                            )
+                        _append_cost(
+                            cost_data,
+                            seen_cost,
+                            subject=subject,
+                            metric="solvency",
+                            value=max(0.0, min(1.0, 1.0 - value)),
+                            unit="ratio",
+                            period=period_hint,
+                            source=str(
+                                ed.get("source_name") or ed.get("source_id") or "AKShare"
+                            ),
+                            notes=(
+                                "由 1-资产负债率计算；"
+                                f"evidence_id={ed.get('evidence_id') or ''}"
+                            ),
+                        )
+
+            # 无结构化行时：候选财报新闻，包末按优先级抽取
+            if (
+                group == "financial"
+                and subject
+                and subject != project.industry_chain
+                and not rows
+                and (title or excerpt)
+            ):
+                text_extract_candidates.append(
+                    (
+                        _text_extract_priority(title, excerpt),
+                        title,
+                        excerpt,
+                        str(ed.get("source_name") or ed.get("source_id") or "financial_news"),
+                    )
+                )
+
+        text_extract_candidates.sort(key=lambda x: x[0], reverse=True)
+        for _prio, title, excerpt, source_name in text_extract_candidates:
+            parsed = _extract_financials_from_text(f"{title}\n{excerpt}")
+            if not parsed:
+                continue
+            for metric, value in parsed.items():
+                _append_cost(
+                    cost_data,
+                    seen_cost,
+                    subject=subject,
+                    metric=metric,
+                    value=float(value),
+                    unit="ratio" if metric != "asset_scale" else "CNY",
+                    period="text_extract",
+                    source=source_name,
+                    notes="text_extract",
+                )
 
             if group == "policy" and fulltext_verified and title:
                 reg_id = str(ed.get("evidence_id") or title)
@@ -342,6 +548,15 @@ def map_packages_to_evidence(
         elif name not in researched_subjects:
             missing_research.append(name)
 
+    # 已抽出可打分财务指标的企业，不得再标为整企数据不足
+    entities_with_scorable = {
+        str(item.entity)
+        for item in cost_data
+        if item.entity
+        and item.value is not None
+        and item.metric in _SCORABLE_COST_METRICS
+    }
+
     # 检索失败/空包的企业也记入缺口名单
     for pkg in raw_packages:
         if not isinstance(pkg, dict):
@@ -349,15 +564,27 @@ def map_packages_to_evidence(
         identity = pkg.get("subject_identity") or {}
         subject = str(identity.get("subject") or "")
         status = str(pkg.get("task_status") or "")
-        evidence_n = len(pkg.get("evidence") or [])
+        evidence_items = pkg.get("evidence") or []
+        evidence_n = len(evidence_items)
         coverage = pkg.get("source_coverage") or {}
-        completed = set(coverage.get("completed_groups") or []) if isinstance(coverage, dict) else set()
-        usable_core = completed & {
+        completed = (
+            set(coverage.get("completed_groups") or [])
+            if isinstance(coverage, dict)
+            else set()
+        )
+        evidence_groups = {
+            str((ev.get("metadata") or {}).get("group") or "")
+            for ev in evidence_items
+            if isinstance(ev, dict)
+        }
+        usable_core = (completed | evidence_groups) & {
             "business_registry",
             "financial",
             "market",
             "broker_report",
         }
+        if subject in entities_with_scorable:
+            continue
         if (
             subject
             and subject != project.industry_chain
@@ -366,6 +593,10 @@ def map_packages_to_evidence(
         ):
             # partial 仅代表仍有缺口；已有可用核心经营资料时不能把整家企业判为无数据。
             missing_research.append(subject)
+
+    missing_research = [
+        name for name in missing_research if name not in entities_with_scorable
+    ]
 
     return EvidencePack(
         project_id=project.project_id,

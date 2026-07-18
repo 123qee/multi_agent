@@ -175,13 +175,41 @@ class OrchestratorAgent:
                     industry, corporate = build_evaluation_inputs(
                         project, evidence, risk, cleaned
                     )
-                    extras: dict[str, Any] = {
-                        "insufficient_data_enterprises": list(
-                            (evidence.extras or {}).get(
-                                "insufficient_data_enterprises"
+                    # 已注入可打分指标的企业从不足名单剔除
+                    scored_names = {
+                        e.name
+                        for e in corporate.enterprises
+                        if any(
+                            getattr(e, f, None) is not None
+                            for f in (
+                                "revenue_growth",
+                                "gross_margin",
+                                "asset_scale",
+                                "solvency",
+                                "rd_intensity",
+                                "supplier_count",
+                                "customer_count",
+                                "tech_barrier",
+                                "market_share",
+                                "chain_revenue_share",
+                                "order_fulfillment",
                             )
-                            or []
-                        ),
+                        )
+                    }
+                    raw_insufficient = list(
+                        (evidence.extras or {}).get("insufficient_data_enterprises")
+                        or []
+                    )
+                    if cleaned is not None:
+                        raw_insufficient = [
+                            e.name
+                            for e in cleaned.enterprises
+                            if e.insufficient_data
+                        ] or raw_insufficient
+                    extras: dict[str, Any] = {
+                        "insufficient_data_enterprises": [
+                            n for n in raw_insufficient if n not in scored_names
+                        ],
                     }
                     if cleaned is not None:
                         extras["chain_metrics"] = dict(cleaned.chain_metrics or {})

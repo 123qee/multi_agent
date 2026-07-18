@@ -119,7 +119,7 @@ def build_evaluation_inputs(
         )
         if cleaned is not None and cleaned.enterprises:
             nodes = [e.name for e in cleaned.enterprises] or nodes
-        # 顺序链式边，缺交易额时由建模侧兜底
+        # 顺序链式边仅为拓扑占位，非真实交易图；建模侧应对退化图降权
         edges = [
             ChainEdge(source=nodes[i], target=nodes[i + 1], amount=None)
             for i in range(len(nodes) - 1)
@@ -135,6 +135,7 @@ def build_evaluation_inputs(
             policy_sentiment=chain_metrics.get("policy_sentiment"),
             extras={
                 "bridged_from": "evidence_pack",
+                "synthetic_chain_edges": True,
                 "from_data_cleaning": cleaned is not None,
                 **chain_metrics,
             },
@@ -214,10 +215,19 @@ def build_evaluation_inputs(
         if item.value is None or not item.entity:
             continue
         financial_by_entity.setdefault(item.entity, {})[item.metric] = float(item.value)
+
+    def _lookup_entity_metrics(name: str) -> dict[str, float]:
+        if name in financial_by_entity:
+            return financial_by_entity[name]
+        for key, metrics in financial_by_entity.items():
+            if name in key or key in name:
+                return metrics
+        return {}
+
     if financial_by_entity and corporate.enterprises:
         enriched: list[CorporateMetrics] = []
         for ent in corporate.enterprises:
-            metrics = financial_by_entity.get(ent.name, {})
+            metrics = _lookup_entity_metrics(ent.name)
             if not metrics:
                 enriched.append(ent)
                 continue
@@ -226,9 +236,17 @@ def build_evaluation_inputs(
                 ("revenue_growth", "revenue_growth"),
                 ("gross_margin", "gross_margin"),
                 ("solvency", "solvency"),
+                ("asset_scale", "asset_scale"),
+                ("total_assets_2025", "asset_scale"),
+                ("total_assets", "asset_scale"),
+                ("rd_intensity", "rd_intensity"),
             ):
-                if source_metric in metrics:
-                    updates[target_field] = metrics[source_metric]
+                if source_metric not in metrics:
+                    continue
+                # 已有观测值不覆盖
+                if getattr(ent, target_field, None) is not None and target_field not in updates:
+                    continue
+                updates[target_field] = metrics[source_metric]
             extras = dict(ent.extras or {})
             extras["financial_metrics_from_research"] = sorted(metrics)
             if updates:
@@ -494,7 +512,13 @@ class ReportAdapter:
                 uniq_alerts.append(a)
 
         score = evaluation.industry_score if evaluation else None
-        lines.append(f"总体结论：{overall_conclusion(score, uniq_alerts)}")
+        inferred_ratio = None
+        if evaluation is not None and evaluation.industry_detail.dimensions:
+            dims = evaluation.industry_detail.dimensions
+            inferred_ratio = sum(1 for d in dims if d.inferred) / max(len(dims), 1)
+        lines.append(
+            f"总体结论：{overall_conclusion(score, uniq_alerts, inferred_ratio=inferred_ratio)}"
+        )
         if project.sample_enterprises:
             lines.append(f"样本企业：{'、'.join(project.sample_enterprises)}。")
         lines.append("")
@@ -648,9 +672,21 @@ class ReportAdapter:
                 "特别关注大客户回款节奏与出口/补贴政策变化。"
             )
         elif score is not None and score < 55:
-            lines.append(
-                "授信调整：景气偏弱，建议提高贷后频率至月度，严控新增经营贷，先看回款再谈续作。"
-            )
+            inferred_n = 0
+            dim_n = 0
+            if evaluation is not None:
+                dims = evaluation.industry_detail.dimensions or []
+                dim_n = len(dims)
+                inferred_n = sum(1 for d in dims if d.inferred)
+            if dim_n and inferred_n >= max(1, int(dim_n * 0.67)):
+                lines.append(
+                    "授信调整：六维多为缺数推断，综合分可信度不足，不宜按「景气偏弱」收紧；"
+                    "建议先补交易图/订单与财报核验，再定贷后频率。"
+                )
+            else:
+                lines.append(
+                    "授信调整：景气偏弱，建议提高贷后频率至月度，严控新增经营贷，先看回款再谈续作。"
+                )
         else:
             lines.append(
                 "授信调整：维持现有授信节奏，但对告警客群加密存货与合同负债跟踪；"

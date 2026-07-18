@@ -127,10 +127,21 @@ def dim_business_line(dimension: str, score: float | None) -> str:
     return f"{theme}：{verdict}"
 
 
-def overall_conclusion(industry_score: float | None, alerts: list[str]) -> str:
+def overall_conclusion(
+    industry_score: float | None,
+    alerts: list[str],
+    *,
+    inferred_ratio: float | None = None,
+) -> str:
     """一句话总体结论（投研日报开头）。"""
     alert_join = "；".join(alerts[:2]) if alerts else ""
-    if industry_score is None:
+    # 六维大量缺数推断时，禁止把默认/退化图分数叙事成真实景气强弱
+    if inferred_ratio is not None and inferred_ratio >= 0.67:
+        base = (
+            "证据覆盖不足，多数景气维度由缺数推断得到，综合分仅供内部参考，"
+            "不宜据此判定景气强弱；建议补齐交易关系与核心财报后再定调合作节奏。"
+        )
+    elif industry_score is None:
         base = "证据尚不充分，建议先补经营数据再定调合作节奏。"
     elif industry_score >= 75:
         base = "景气度偏强，可对核心/骨干客户优先配置资源，但仍需按分层差异化推进。"

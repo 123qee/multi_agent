@@ -306,14 +306,11 @@ class ChainEvaluationAgent:
         for ent in corporate.enterprises:
             node_c = centrality.get(ent.name, {})
             has_metrics = self._has_observable_metrics(ent)
-            flagged_insufficient = (
+            # 已有可观测指标时优先打分，不再被历史 insufficient 名单一票否决
+            flagged_insufficient = (not has_metrics) and (
                 ent.name in insufficient
                 or bool((ent.extras or {}).get("insufficient_data"))
-                or (
-                    not has_metrics
-                    and str(actions.get(ent.name, "")).lower()
-                    in {"exclude", "downgrade"}
-                )
+                or str(actions.get(ent.name, "")).lower() in {"exclude", "downgrade"}
             )
 
             # 无真实经营指标：实话实说，不打默认分、不用 0 分伪装边缘层
@@ -716,6 +713,9 @@ class ChainEvaluationAgent:
     def _infer_value_distribution(graph: nx.DiGraph | None) -> float:
         if graph is None or graph.number_of_edges() == 0:
             return _DEFAULT_DIM_SCORE
+        # 单边/极少边时 HHI 数学上必然“完美均匀”，属退化图，不给满分
+        if graph.number_of_edges() < 2:
+            return _DEFAULT_DIM_SCORE
         weights = [float(d.get("weight", 1.0)) for _, _, d in graph.edges(data=True)]
         total = sum(weights)
         if total <= 0:
@@ -740,6 +740,10 @@ class ChainEvaluationAgent:
                 return 30.0
             return max(0.0, min(100.0, min(t, 12.0) / 12.0 * 100.0))
         if graph is None or graph.number_of_nodes() < 2 or graph.number_of_edges() == 0:
+            return _DEFAULT_DIM_SCORE
+        # 合成两点一线路径长度恒为 1，会虚高到 100；占位图直接回默认分
+        synthetic = bool((industry.extras or {}).get("synthetic_chain_edges"))
+        if synthetic or graph.number_of_edges() < 2 or graph.number_of_nodes() < 3:
             return _DEFAULT_DIM_SCORE
         try:
             # 平均最短路径越短，传导越快

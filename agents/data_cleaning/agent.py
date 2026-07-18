@@ -29,13 +29,19 @@ from schemas.project import ProjectInput
 from schemas.risk import CostItem, EvidencePack
 
 
-_MARGIN_KEYS = ("毛利", "利润率", "净利率", "营业利润", "gross", "margin", "profit")
+_MARGIN_KEYS = ("毛利", "利润率", "净利率", "营业利润", "gross_margin", "gross margin")
 _UTIL_KEYS = ("产能", "利用率", "产销", "capacity", "utilization", "order")
 _TURNOVER_KEYS = ("周转", "库存", "inventory", "turnover", "dso", "dpo", "账期", "应收", "应付")
 _SUPPLIER_KEYS = ("供应商", "supplier")
-_ASSET_KEYS = ("资产", "asset", "总资产")
-_RD_KEYS = ("研发", "rd", "r&d")
-_GROWTH_KEYS = ("增速", "增长", "growth", "营收")
+_ASSET_KEYS = ("total_assets", "asset_scale", "总资产", "资产规模")
+_RD_KEYS = ("研发", "rd_intensity", "r&d")
+_GROWTH_KEYS = ("revenue_growth", "增速", "同比增长")
+
+
+def _fv_profile(value: Any) -> Any:
+    if isinstance(value, dict):
+        return value.get("value", value)
+    return value
 
 
 class DataCleaningAgent:
@@ -125,9 +131,11 @@ class DataCleaningAgent:
                 "research_package_count": (pack.extras or {}).get(
                     "research_package_count"
                 ),
-                "insufficient_data_enterprises": list(
-                    (pack.extras or {}).get("insufficient_data_enterprises") or []
-                ),
+                "insufficient_data_enterprises": [
+                    e.name
+                    for e in enterprises
+                    if e.insufficient_data
+                ],
             },
             summary=summary,
         )
@@ -226,7 +234,9 @@ class DataCleaningAgent:
             )
             self._fill_from_costs(profile, ent_costs)
             self._fill_from_research_extras(profile, pack, name)
-            if not self._has_any_metric(profile):
+            if self._has_any_metric(profile):
+                profile.insufficient_data = False
+            else:
                 gaps.append(f"{name}: 缺少可建模的经营/财务字段")
                 profile.insufficient_data = True
             profiles.append(profile)
@@ -243,13 +253,26 @@ class DataCleaningAgent:
         self, profile: EnterpriseCleanedProfile, costs: list[CostItem]
     ) -> None:
         for c in costs:
-            metric = (c.metric or "").lower()
+            metric = (c.metric or "").lower().strip()
             raw_metric = c.metric or ""
             val = c.value
             if val is None:
                 continue
-            if any(k in raw_metric or k in metric for k in _MARGIN_KEYS):
-                # 若 >1 视为百分数
+            # 精确指标名优先，避免 revenue/asset 被增速/毛利关键词误伤
+            if metric == "revenue_growth":
+                profile.revenue_growth = val / 100.0 if abs(val) > 1.0 else val
+            elif metric == "gross_margin":
+                profile.gross_margin = val / 100.0 if val > 1.0 else val
+            elif metric == "solvency":
+                profile.solvency = val / 100.0 if val > 1.0 else val
+            elif metric in {"asset_scale", "total_assets", "total_assets_2025"}:
+                profile.asset_scale = float(val)
+            elif metric == "rd_intensity":
+                profile.rd_intensity = val / 100.0 if val > 1.0 else val
+            elif metric == "debt_ratio" and profile.solvency is None:
+                ratio = val / 100.0 if val > 1.0 else val
+                profile.solvency = max(0.0, min(1.0, 1.0 - ratio))
+            elif any(k in raw_metric or k in metric for k in _MARGIN_KEYS):
                 profile.gross_margin = val / 100.0 if val > 1.0 else val
             elif any(k in raw_metric or k in metric for k in _GROWTH_KEYS):
                 profile.revenue_growth = val / 100.0 if abs(val) > 1.0 else val
@@ -282,11 +305,15 @@ class DataCleaningAgent:
         for pkg in packages:
             if not isinstance(pkg, dict):
                 continue
-            subj = (
-                (pkg.get("subject_identity") or {}).get("name")
-                if isinstance(pkg.get("subject_identity"), dict)
-                else pkg.get("subject")
-            )
+            identity = pkg.get("subject_identity") or {}
+            if isinstance(identity, dict):
+                subj = (
+                    identity.get("subject")
+                    or identity.get("name")
+                    or identity.get("display_name")
+                )
+            else:
+                subj = pkg.get("subject")
             if subj and not self._entity_match(str(subj), name):
                 # 行业级 package 也可贡献链级，跳过企业字段
                 continue
@@ -305,8 +332,20 @@ class DataCleaningAgent:
             profile_blob = pkg.get("company_profile") or {}
             if isinstance(profile_blob, dict):
                 if profile.gross_margin is None and profile_blob.get("gross_margin") is not None:
-                    gm = float(profile_blob["gross_margin"])
+                    gm = float(_fv_profile(profile_blob["gross_margin"]))
                     profile.gross_margin = gm / 100.0 if gm > 1.0 else gm
+                if profile.revenue_growth is None and profile_blob.get("revenue_growth") is not None:
+                    rg = float(_fv_profile(profile_blob["revenue_growth"]))
+                    profile.revenue_growth = rg / 100.0 if abs(rg) > 1.0 else rg
+                if profile.asset_scale is None:
+                    for key in ("asset_scale", "total_assets_2025", "total_assets"):
+                        if profile_blob.get(key) is None:
+                            continue
+                        profile.asset_scale = float(_fv_profile(profile_blob[key]))
+                        break
+                if profile.solvency is None and profile_blob.get("solvency") is not None:
+                    sv = float(_fv_profile(profile_blob["solvency"]))
+                    profile.solvency = sv / 100.0 if sv > 1.0 else sv
                 if profile.supplier_count is None and profile_blob.get("supplier_count") is not None:
                     profile.supplier_count = int(profile_blob["supplier_count"])
                 if profile.customer_count is None and profile_blob.get("customer_count") is not None:
@@ -314,7 +353,6 @@ class DataCleaningAgent:
                 if profile.tech_barrier is None and profile_blob.get("tech_barrier") is not None:
                     tb = float(profile_blob["tech_barrier"])
                     profile.tech_barrier = tb if tb <= 100 else min(100.0, tb)
-
     @staticmethod
     def _has_any_metric(p: EnterpriseCleanedProfile) -> bool:
         return any(
