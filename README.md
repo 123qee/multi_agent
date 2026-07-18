@@ -12,6 +12,10 @@ multi_Agent/
 │   │   ├── agent.py         # 门面（对接主控 EvidencePack）
 │   │   ├── cmb-research-agent-0.2.0-.../  # 行研内核包
 │   │   └── fixtures/        # 离线 fixture
+│   ├── knowledge_base/      # 离线知识库子 Agent（产业链/企业兜底）
+│   │   ├── agent.py         # 检索与丰富 EvidencePack
+│   │   ├── store.py         # JSON 知识库读取
+│   │   └── data/            # chain_ratings / skeleton / real_enterprises 等
 │   ├── data_cleaning/       # 数据清理（建模特征工程）
 │   ├── router/              # 路由规划
 │   ├── risk_audit/          # 风险审计
@@ -72,7 +76,8 @@ python orchestrator.py -q "新能源车产业链景气如何？" --no-llm
 - `answer.md` — 问答回答（标准格式文档）
 - `result.json` — 完整结果
 - `plan.json` — 路由计划
-- `evidence_pack.json` — 行研证据包
+- `evidence_pack.json` — 行研证据包（经知识库丰富后）
+- `knowledge_context.json` — 离线知识库检索上下文
 - `cleaned_features.json` — 数据清理特征包（建模用）
 - `research_materials/industry_semiconductor.md|json` — 半导体产业信息与证据，不含业务评分
 - `research_materials/company_smic.md|json` — 中芯国际企业信息与证据，不含业务评分
@@ -86,13 +91,14 @@ python orchestrator.py -q "新能源车产业链景气如何？" --no-llm
 question
   → 路由规划（router）
   → 行研检索（agents/research）
+  → 离线知识库（agents/knowledge_base：六维评价/节点画像/真实企业兜底）
   → 数据清理（agents/data_cleaning：量化指标 → 0–1 特征）
   → 风险审计（risk_audit）
   → 景气建模（chain_evaluation，含金融因果告警）
   → 报告 → output/
 ```
 
-行研失败或结果过稀时，自动回退为最小可运行证据包，保证流水线可继续。
+行研失败或结果过稀时，自动回退为最小可运行证据包；知识库子 Agent 会继续用固化 JSON 丰富证据（覆盖半导体、新能源汽车、机器人、生物医药、低空经济）。
 
 ## 数据源
 

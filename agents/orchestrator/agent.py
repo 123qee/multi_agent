@@ -9,6 +9,7 @@ from typing import Any
 
 from agents.chain_evaluation import ChainEvaluationAgent
 from agents.data_cleaning import DataCleaningAgent
+from agents.knowledge_base import KnowledgeBaseAgent
 from agents.research import ResearchAgent
 from agents.risk_audit import RiskAuditAgent
 from agents.router import RouterAgent
@@ -30,7 +31,8 @@ class OrchestratorAgent:
 
     调用链：
     question → 解析 ProjectInput → Router 规划
-            → Research 证据包 → DataCleaning → RiskAudit → ChainEvaluation
+            → Research 证据包 → KnowledgeBase 兜底丰富
+            → DataCleaning → RiskAudit → ChainEvaluation
             → Report/问答 → 写入 output/
     """
 
@@ -47,6 +49,7 @@ class OrchestratorAgent:
         self.parser = QuestionParser()
         self.router = RouterAgent(use_llm=use_llm)
         self.research = ResearchAgent(use_llm=use_llm)
+        self.knowledge_base = KnowledgeBaseAgent()
         self.data_cleaning = DataCleaningAgent()
         self.risk_audit = RiskAuditAgent(use_llm=use_llm)
         self.chain_eval = ChainEvaluationAgent()
@@ -117,6 +120,47 @@ class OrchestratorAgent:
                             "package_count": (evidence.extras or {}).get(
                                 "research_package_count"
                             ),
+                        }
+                    )
+
+                elif task.agent == AgentName.KNOWLEDGE_BASE:
+                    kb_out = self.knowledge_base.collect(project, evidence)
+                    evidence = kb_out["evidence_pack"]
+                    artifacts["evidence_pack"] = evidence.model_dump(mode="json")
+                    artifacts["knowledge_context"] = kb_out["knowledge_context"]
+                    plan = self.router.mark_task_done(
+                        plan,
+                        task.task_id,
+                        artifact_key="knowledge_context",
+                        artifact_value=kb_out["summary"],
+                    )
+                    # 同步刷新 evidence_pack 产物元数据
+                    plan = plan.model_copy(
+                        update={
+                            "global_state": plan.global_state.model_copy(
+                                update={
+                                    "artifacts": {
+                                        **plan.global_state.artifacts,
+                                        "evidence_pack": {
+                                            "status": "ready",
+                                            "enterprise_count": len(evidence.enterprises),
+                                            "enriched_by": "knowledge_base",
+                                            "kb_status": kb_out["summary"].get("status"),
+                                        },
+                                    }
+                                }
+                            )
+                        }
+                    )
+                    summary = dict(kb_out["summary"])
+                    kb_status = summary.pop("status", None)
+                    trace.append(
+                        {
+                            "step": task.task_id,
+                            "agent": task.agent.value,
+                            "status": "done",
+                            "kb_status": kb_status,
+                            **summary,
                         }
                     )
 
@@ -452,6 +496,15 @@ class OrchestratorAgent:
             )
             paths["evidence_pack"] = p
             paths.update(export_research_materials(evidence, run_dir))
+
+        kb_ctx = artifacts.get("knowledge_context")
+        if kb_ctx is not None:
+            p = run_dir / "knowledge_context.json"
+            p.write_text(
+                json.dumps(kb_ctx, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
+            )
+            paths["knowledge_context"] = p
 
         if cleaned is not None:
             p = run_dir / "cleaned_features.json"

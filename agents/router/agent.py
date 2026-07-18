@@ -39,9 +39,10 @@ class RouterAgent:
 
     AGENT_NAME = AgentName.ROUTER
 
-    # 标准流水线：检索 → 数据清理 → 风险审计 → 建模 → 报告
+    # 标准流水线：检索 → 知识库兜底 → 数据清理 → 风险审计 → 建模 → 报告
     PIPELINE_ORDER = (
         AgentName.RESEARCH,
+        AgentName.KNOWLEDGE_BASE,
         AgentName.DATA_CLEANING,
         AgentName.RISK_AUDIT,
         AgentName.CHAIN_PROSPERITY,
@@ -121,6 +122,17 @@ class RouterAgent:
         # research 变更时，下游全部联动刷新
         if AgentName.RESEARCH in must_rerun:
             must_rerun.update(self.PIPELINE_ORDER)
+
+        # 知识库变更 → 清理/风险/建模/报告联动
+        if AgentName.KNOWLEDGE_BASE in must_rerun:
+            must_rerun.update(
+                {
+                    AgentName.DATA_CLEANING,
+                    AgentName.RISK_AUDIT,
+                    AgentName.CHAIN_PROSPERITY,
+                    AgentName.REPORT,
+                }
+            )
 
         # 清理变更 → 下游建模/报告联动；风险变更 → 建模联动
         if AgentName.DATA_CLEANING in must_rerun:
@@ -281,6 +293,21 @@ class RouterAgent:
                 priority=1,
             ),
             AgentTask(
+                task_id="task_knowledge_base",
+                agent=AgentName.KNOWLEDGE_BASE,
+                title=f"离线知识库补全「{chain}」上下文",
+                objective=(
+                    "读取固化产业链骨架/节点画像/六维评价/真实企业信息，"
+                    "在联网检索失败或证据过稀时兜底，并丰富 evidence_pack"
+                ),
+                depends_on=["task_research"],
+                parallel_group=None,
+                inputs_needed=["evidence_pack", "project_input"],
+                expected_outputs=["knowledge_context", "evidence_pack"],
+                status=TaskStatus.PENDING,
+                priority=2,
+            ),
+            AgentTask(
                 task_id="task_data_cleaning",
                 agent=AgentName.DATA_CLEANING,
                 title="按建模维度清理行研数据",
@@ -288,12 +315,12 @@ class RouterAgent:
                     "对照六维建模与金融量化指标，对证据包做字段筛选、特征工程（0–1）"
                     "与缺失补全，输出 CleanedFeaturePack 供建模消费"
                 ),
-                depends_on=["task_research"],
+                depends_on=["task_knowledge_base"],
                 parallel_group=None,
                 inputs_needed=["evidence_pack", "project_input"],
                 expected_outputs=["cleaned_features"],
                 status=TaskStatus.PENDING,
-                priority=2,
+                priority=3,
             ),
             AgentTask(
                 task_id="task_risk_audit",
@@ -303,12 +330,12 @@ class RouterAgent:
                     "基于证据包核验法律、合规、舆情、诉讼处罚等风险；"
                     "输出结构化风险结论（等级/类型/影响对象/建议权重），供建模消费"
                 ),
-                depends_on=["task_research"],
+                depends_on=["task_knowledge_base"],
                 parallel_group="post_research",
                 inputs_needed=["evidence_pack"],
                 expected_outputs=["risk_annotations"],
                 status=TaskStatus.PENDING,
-                priority=2,
+                priority=3,
             ),
         ]
 
@@ -325,13 +352,14 @@ class RouterAgent:
                         "输出 AnalysisReport（断链节点/高价值客群/因果告警）"
                     ),
                     depends_on=[
-                        "task_research",
+                        "task_knowledge_base",
                         "task_data_cleaning",
                         "task_risk_audit",
                     ],
                     parallel_group=None,
                     inputs_needed=[
                         "evidence_pack",
+                        "knowledge_context",
                         "cleaned_features",
                         "risk_annotations",
                     ],
@@ -341,18 +369,23 @@ class RouterAgent:
                         "analysis_report",
                     ],
                     status=TaskStatus.PENDING,
-                    priority=3,
+                    priority=4,
                 )
             )
 
-        report_inputs = ["risk_annotations", "cleaned_features"]
-        report_deps = ["task_research", "task_data_cleaning", "task_risk_audit"]
+        report_inputs = ["risk_annotations", "cleaned_features", "knowledge_context"]
+        report_deps = [
+            "task_knowledge_base",
+            "task_data_cleaning",
+            "task_risk_audit",
+        ]
         if include_chain:
             report_inputs = [
                 "chain_map",
                 "prosperity_scores",
                 "risk_annotations",
                 "cleaned_features",
+                "knowledge_context",
             ]
             report_deps.append("task_chain_prosperity")
 
@@ -370,7 +403,7 @@ class RouterAgent:
                 inputs_needed=report_inputs,
                 expected_outputs=["report_draft", "answer_md"],
                 status=TaskStatus.PENDING,
-                priority=4,
+                priority=5,
             )
         )
 
@@ -698,6 +731,7 @@ class RouterAgent:
     def _artifact_key(agent: AgentName) -> str | None:
         return {
             AgentName.RESEARCH: "evidence_pack",
+            AgentName.KNOWLEDGE_BASE: "knowledge_context",
             AgentName.DATA_CLEANING: "cleaned_features",
             AgentName.RISK_AUDIT: "risk_annotations",
             AgentName.CHAIN_PROSPERITY: "prosperity_scores",
@@ -708,6 +742,7 @@ class RouterAgent:
     def _completed_agents_from_artifacts(artifacts: dict[str, Any]) -> list[AgentName]:
         mapping = {
             "evidence_pack": AgentName.RESEARCH,
+            "knowledge_context": AgentName.KNOWLEDGE_BASE,
             "cleaned_features": AgentName.DATA_CLEANING,
             "risk_annotations": AgentName.RISK_AUDIT,
             "prosperity_scores": AgentName.CHAIN_PROSPERITY,
@@ -761,6 +796,7 @@ class RouterAgent:
         analysis_ids = [
             tid
             for tid in (
+                "task_knowledge_base",
                 "task_data_cleaning",
                 "task_risk_audit",
                 "task_chain_prosperity",
@@ -781,6 +817,7 @@ class RouterAgent:
     def _artifact_present(task_id: str, artifacts: dict[str, Any]) -> bool:
         mapping = {
             "task_research": "evidence_pack",
+            "task_knowledge_base": "knowledge_context",
             "task_data_cleaning": "cleaned_features",
             "task_risk_audit": "risk_annotations",
             "task_chain_prosperity": "prosperity_scores",

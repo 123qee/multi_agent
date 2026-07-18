@@ -19,4 +19,6 @@ research_materials/
 *.zip
 
 data/
+!agents/knowledge_base/data/
+!agents/knowledge_base/data/**
 
