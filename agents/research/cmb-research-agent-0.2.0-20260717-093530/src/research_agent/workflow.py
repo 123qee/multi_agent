@@ -73,6 +73,7 @@ class ResearchWorkflow:
         self.evaluation_coordinator = MarketingEvaluationCoordinator()
 
     def run(self, task: ResearchTask) -> ResearchPackage:
+        deadline = time.monotonic() + task.time_budget_seconds
         snapshot_key = self._snapshot_key(task)
         if not task.force_refresh:
             cached = self.store.get(snapshot_key)
@@ -93,6 +94,7 @@ class ResearchWorkflow:
             start_date=(as_of - timedelta(days=365)).isoformat(),
             end_date=task.as_of_date,
             limit=min(task.document_budget, 500),
+            deadline_monotonic=deadline,
         )
         all_evidence = []
         structured_by_group: dict[str, list[dict[str, Any]]] = {}
@@ -121,6 +123,18 @@ class ResearchWorkflow:
         current_tier: int | None = None
         tier_got_signal = False
         for source in selected_sources:
+            if time.monotonic() >= deadline:
+                source_runs.append(
+                    SourceRun(
+                        source_id=source.profile.source_id,
+                        status=Availability.TEMPORARILY_UNAVAILABLE,
+                        item_count=0,
+                        duration_ms=0,
+                        error="time budget exhausted before source execution",
+                        from_cache=False,
+                    )
+                )
+                continue
             tier = int(getattr(source.profile, "network_tier", 2))
             if current_tier is None:
                 current_tier = tier

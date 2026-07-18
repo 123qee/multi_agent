@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import html
 import re
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -247,21 +249,32 @@ def _bing_news_query(plan: dict[str, str], subject: str) -> str:
     """Use concise strategy-specific queries because Bing RSS degrades on long Chinese prompts."""
     year = str(datetime.now().year)
     suffixes = {
-        "chain_stage_material": f"硅片 光刻胶 特气 价格 产能 {year}",
-        "chain_stage_equipment": f"半导体设备 光刻 刻蚀 国产化 交期 {year}",
-        "chain_stage_manufacturing": f"晶圆制造 产能利用率 订单 {year}",
-        "chain_stage_downstream": f"封装测试 汽车电子 AI 需求 {year}",
-        "industry_transmission": f"晶圆 报价 出货 交付周期 账期 {year}",
-        "industry_value_distribution": f"材料 设备 制造 封测 毛利率 {year}",
+        "exact": f"新闻 经营 {year}",
+        "synonym": f"新闻 业绩 风险 {year}",
+        "community": f"舆情 争议 业绩 {year}",
+        "broker_report": f"研报 深度报告 {year}",
+        "disclosure": f"公告 年报 {year}",
+        "annual_report": f"年度报告 年报 {year}",
+        "exchange_filing": f"交易所 公告 年报 {year}",
+        "news": f"新闻 {year}",
+        "media": f"新闻 经营动态 {year}",
+        "negative_check": f"风险 监管 处罚 {year}",
+        "legal_case": f"诉讼 仲裁 处罚 {year}",
+        "chain_stage_material": f"上游 原材料 价格 产能 库存 {year}",
+        "chain_stage_equipment": f"上游 设备 国产化 交付周期 {year}",
+        "chain_stage_manufacturing": f"中游 制造 产能利用率 订单 {year}",
+        "chain_stage_downstream": f"下游 需求 出货 库存 {year}",
+        "industry_transmission": f"价格 出货 交付周期 账期 {year}",
+        "industry_value_distribution": f"上游 中游 下游 毛利率 利润分布 {year}",
         "industry_supply_demand": f"产能利用率 订单 库存 供需 {year}",
         "industry_collaboration": f"客户 供应商 集中度 产业链协同 {year}",
-        "industry_bottleneck": f"光刻机 EDA 出口管制 卡脖子 {year}",
+        "industry_bottleneck": f"关键资源 核心技术 出口管制 断链风险 {year}",
         "industry_external_environment": f"工信部 政策 补贴 出口管制 {year}",
-        "company_chain_position": f"晶圆代工 市场份额 供应商 客户 {year}",
-        "company_operating": f"产能利用率 资本开支 毛利率 营收 {year}",
+        "company_chain_position": f"产业链地位 市场份额 供应商 客户 {year}",
+        "company_operating": f"产能利用率 销量 资本开支 毛利率 营收 {year}",
         "company_settlement_proxy": "应收账款 应付账款 周转天数 年报",
         "company_concentration": "前五大客户 前五大供应商 集中度 年报",
-        "company_bottleneck": f"出口管制 关键设备 供应链中断 {year}",
+        "company_bottleneck": f"关键资源 核心技术 单一来源 供应链中断 {year}",
     }
     strategy = str(plan.get("strategy") or "")
     suffix = suffixes.get(strategy)
@@ -280,6 +293,7 @@ class SearchApiSource(DataSource):
         crawl_allowed_hosts: tuple[str, ...] = (),
         crawl_max_documents: int = 5,
         max_queries: int = 24,
+        requests_per_minute: int = 6,
         base_url: str | None = None,
         api_path: str | None = None,
     ) -> None:
@@ -316,6 +330,9 @@ class SearchApiSource(DataSource):
         path = api_path or path
         self.path = path
         self.max_queries = max(1, min(max_queries, 40))
+        self.min_query_interval = 60.0 / max(1, requests_per_minute)
+        self._query_lock = threading.Lock()
+        self._next_query_at = 0.0
         self.profile = SourceProfile(
             source_id=provider,
             display_name=name,
@@ -348,6 +365,7 @@ class SearchApiSource(DataSource):
                 default_headers=header,
                 require_https=True,
                 retry_post_on_transport_error=True,
+                retry_rate_limit=False,
             )
         )
         self.builder = _EvidenceBuilder(
@@ -381,13 +399,21 @@ class SearchApiSource(DataSource):
         buckets: list[tuple[dict[str, str], list[dict[str, Any]]]] = []
         failures = 0
         last_error: str | None = None
+        terminal_status: Availability | None = None
         per_query = max(1, min(10, query.limit // max(1, len(plans))))
         for plan in plans:
+            if not self._wait_for_query_slot(query.deadline_monotonic):
+                last_error = "time budget exhausted before next search query"
+                terminal_status = Availability.TEMPORARILY_UNAVAILABLE
+                break
             try:
                 rows = self._search(plan, per_query)
             except ApiClientError as exc:
                 failures += 1
                 last_error = str(exc)
+                if exc.status_code == 429:
+                    terminal_status = Availability.RATE_LIMITED
+                    break
                 continue
             buckets.append((plan, rows))
         evidence = _build_stratified_evidence(
@@ -396,10 +422,10 @@ class SearchApiSource(DataSource):
             subject=query.task.subject,
             limit=query.limit,
         )
-        if not evidence and failures:
+        if not evidence and (failures or terminal_status):
             return SourceResult(
                 self.profile.source_id,
-                Availability.TEMPORARILY_UNAVAILABLE,
+                terminal_status or Availability.TEMPORARILY_UNAVAILABLE,
                 error=(
                     f"all {failures} search calls failed"
                     + (f"; last_error={last_error}" if last_error else "")
@@ -407,10 +433,22 @@ class SearchApiSource(DataSource):
             )
         return SourceResult(
             self.profile.source_id,
-            Availability.AVAILABLE,
+            Availability.DEGRADED if terminal_status else Availability.AVAILABLE,
             evidence=evidence[: query.limit],
             structured={"search_discovery": {"candidate_count": len(evidence)}},
+            error=last_error if terminal_status else None,
         )
+
+    def _wait_for_query_slot(self, deadline: float | None) -> bool:
+        with self._query_lock:
+            now = time.monotonic()
+            wait_seconds = max(0.0, self._next_query_at - now)
+            if deadline is not None and now + wait_seconds >= deadline:
+                return False
+            if wait_seconds:
+                time.sleep(wait_seconds)
+            self._next_query_at = time.monotonic() + self.min_query_interval
+            return True
 
     def _select_plans(self, plans: tuple[dict[str, str], ...]) -> list[dict[str, str]]:
         selected: list[dict[str, str]] = []
@@ -512,12 +550,16 @@ class BingNewsRssSource(DataSource):
         enabled: bool,
         timeout_seconds: float = 20.0,
         max_queries: int = 6,
+        requests_per_minute: int = 3,
         crawl_public_pages: bool = False,
         crawl_allowed_hosts: tuple[str, ...] = (),
         crawl_max_documents: int = 5,
     ) -> None:
         self.enabled = enabled
         self.max_queries = max(1, min(max_queries, 40))
+        self.min_query_interval = 60.0 / max(1, requests_per_minute)
+        self._query_lock = threading.Lock()
+        self._next_query_at = 0.0
         self.client = ApiClient(
             ApiClientConfig(
                 base_url="https://www.bing.com",
@@ -597,6 +639,10 @@ class BingNewsRssSource(DataSource):
         failures = 0
         last_error: str | None = None
         for plan in plans[: self.max_queries]:
+            if not self._wait_for_query_slot(query.deadline_monotonic):
+                last_error = "time budget exhausted before next keyword RSS query"
+                failures += 1
+                break
             endpoint = "/news/search"
             rss_query = _bing_news_query(plan, query.task.subject)
             try:
@@ -639,6 +685,17 @@ class BingNewsRssSource(DataSource):
             evidence=evidence[: query.limit],
             structured={"search_discovery": {"candidate_count": len(evidence)}},
         )
+
+    def _wait_for_query_slot(self, deadline: float | None) -> bool:
+        with self._query_lock:
+            now = time.monotonic()
+            wait_seconds = max(0.0, self._next_query_at - now)
+            if deadline is not None and now + wait_seconds >= deadline:
+                return False
+            if wait_seconds:
+                time.sleep(wait_seconds)
+            self._next_query_at = time.monotonic() + self.min_query_interval
+            return True
 
     @staticmethod
     def _parse_rss(raw: str) -> list[dict[str, Any]]:

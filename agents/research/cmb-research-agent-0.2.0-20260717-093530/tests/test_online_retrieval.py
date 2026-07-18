@@ -16,22 +16,26 @@ from research_agent.sources import SourceRegistry, build_default_registry
 from research_agent.sources.base import DataQuery, DataSource, SourceProfile
 from research_agent.sources.search import (
     BingNewsRssSource,
+    SearchApiSource,
     _bing_news_query,
     _build_stratified_evidence,
     _EvidenceBuilder,
 )
 from research_agent.sources.python_libs import (
+    TushareSource,
     _company_relevant_news_result,
     _recent_result,
     _rows_from_frame,
 )
 from research_agent.sources.base import SourceResult
+from research_agent.sources.rest import ItickSource
 from research_agent.tools.api_client import ApiClient, ApiClientConfig, ApiClientError
 from research_agent.workflow import ResearchWorkflow
 from agents.orchestrator.adapters import build_evaluation_inputs
 from agents.orchestrator.material_exporter import export_research_materials
 from agents.orchestrator.question_parser import QuestionParser
 from agents.research.mapper import map_packages_to_evidence
+from agents.research.agent import ResearchAgent as ParentResearchAgent
 from schemas.project import ProjectInput
 
 
@@ -128,6 +132,111 @@ class OnlineRetrievalTests(unittest.TestCase):
         self.assertIn('"半导体"', query)
         self.assertIn("产能利用率", query)
         self.assertNotIn("很长的原始问题", query)
+
+    def test_bing_exact_query_is_short_and_company_specific(self) -> None:
+        query = _bing_news_query(
+            {
+                "strategy": "exact",
+                "query": '"宁德时代" 这是一个不应原样发给RSS的超长研究问题',
+            },
+            "宁德时代",
+        )
+        self.assertEqual(query, '"宁德时代" 新闻 经营 2026')
+        self.assertNotIn("超长研究问题", query)
+
+    def test_new_energy_tasks_have_correct_symbols_and_no_semiconductor_terms(self) -> None:
+        project = ProjectInput(
+            project_id="ev-test",
+            industry_chain="新能源汽车",
+            sample_enterprises=["比亚迪", "宁德时代"],
+        )
+        tasks = ParentResearchAgent(
+            use_llm=False,
+            offline=False,
+            time_budget_seconds=600,
+        )._build_tasks(project)
+        industry = tasks[0]
+        industry_text = " ".join(
+            [*industry["research_questions"], *[
+                item["query"]
+                for item in QueryPlanner().plan(ResearchTask.from_dict(industry))
+            ]]
+        )
+        for forbidden in ("光刻机", "EDA", "晶圆", "硅片", "封装测试"):
+            self.assertNotIn(forbidden, industry_text)
+        self.assertIn("动力电池", industry_text)
+        self.assertIn("购置税", industry_text)
+
+        companies = {task["subject"]: task for task in tasks[1:]}
+        self.assertEqual(
+            (companies["比亚迪"]["symbol"], companies["比亚迪"]["market"]),
+            ("002594", "SZ"),
+        )
+        self.assertEqual(
+            (companies["宁德时代"]["symbol"], companies["宁德时代"]["market"]),
+            ("300750", "SZ"),
+        )
+        self.assertIn(
+            "BYD",
+            companies["比亚迪"]["source_parameters"]["retrieval"]["aliases"],
+        )
+        self.assertIn(
+            "CATL",
+            companies["宁德时代"]["source_parameters"]["retrieval"]["aliases"],
+        )
+        self.assertGreaterEqual(companies["比亚迪"]["time_budget_seconds"], 240)
+
+    def test_market_symbol_mapping_for_tushare_and_itick(self) -> None:
+        self.assertEqual(TushareSource._ts_code("002594", "SZ"), "002594.SZ")
+        self.assertEqual(TushareSource._ts_code("688981.SH", "SZ"), "688981.SH")
+        task = self.task()
+        query = DataQuery(
+            task=task,
+            groups=frozenset({"market"}),
+            symbol="300750",
+            market="SZ",
+        )
+        source = ItickSource(
+            enabled=True,
+            base_url="https://api.itick.org",
+            market_path="/stock/tick",
+            token="test-token",
+        )
+        self.assertEqual(
+            source._market_params(query),
+            {"region": "CN", "exchange": "SZ", "code": "300750"},
+        )
+
+    def test_baidu_429_stops_remaining_queries(self) -> None:
+        class RateLimitedClient:
+            calls = 0
+
+            def post_json(self, *args: object, **kwargs: object) -> object:
+                self.calls += 1
+                raise ApiClientError("API HTTP 429", status_code=429, retryable=True)
+
+        source = SearchApiSource(
+            "baidu_search",
+            enabled=True,
+            token="test-token",
+            max_queries=3,
+            requests_per_minute=60_000,
+        )
+        client = RateLimitedClient()
+        source.client = client  # type: ignore[assignment]
+        result = source.fetch(
+            DataQuery(
+                task=self.task(),
+                groups=frozenset({"news_sentiment"}),
+                limit=5,
+                search_queries=(
+                    {"strategy": "exact", "query": '"中芯国际" 新闻'},
+                    {"strategy": "news", "query": '"中芯国际" 风险'},
+                ),
+            )
+        )
+        self.assertEqual(result.status, Availability.RATE_LIMITED)
+        self.assertEqual(client.calls, 1)
 
     def test_search_candidate_is_upgraded_to_fulltext(self) -> None:
         profile = SourceProfile(
@@ -255,6 +364,29 @@ class OnlineRetrievalTests(unittest.TestCase):
             ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING")
         )
         self.assertEqual(ApiClient._network_error_type(wrapped), "SSLEOFError")
+
+    def test_search_http_client_does_not_retry_429(self) -> None:
+        client = ApiClient(
+            ApiClientConfig(
+                base_url="https://example.com",
+                max_retries=2,
+                backoff_seconds=0,
+                retry_post_on_transport_error=True,
+                retry_rate_limit=False,
+            )
+        )
+        limited = urllib.error.HTTPError(
+            "https://example.com/search",
+            429,
+            "rate limited",
+            hdrs=None,
+            fp=None,
+        )
+        with patch("urllib.request.urlopen", side_effect=limited) as mocked:
+            with self.assertRaises(ApiClientError) as caught:
+                client.post_json("/search", payload={"query": "宁德时代"})
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(caught.exception.status_code, 429)
 
     def test_provider_ssl_failure_does_not_block_keyword_fallback(self) -> None:
         class FailingBaidu(DataSource):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import math
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
@@ -438,14 +439,42 @@ class TushareSource(LazyPythonSource):
         import tushare as ts  # type: ignore
 
         pro = ts.pro_api(self.token)
-        ts_code = query.symbol if "." in query.symbol else query.symbol
-        return self._call(
+        ts_code = self._ts_code(query.symbol, query.market)
+
+        def load_daily() -> Any:
+            frame = None
+            for attempt in range(3):
+                frame = pro.daily(
+                    ts_code=ts_code,
+                    start_date=(query.start_date or query.task.as_of_date).replace("-", ""),
+                    end_date=(query.end_date or query.task.as_of_date).replace("-", ""),
+                )
+                if not bool(getattr(frame, "empty", False)):
+                    return frame
+                if attempt < 2:
+                    time.sleep(0.75 * (attempt + 1))
+            return frame
+
+        result = self._call(
             query,
             f"Tushare Pro 日线 {ts_code}",
-            lambda: pro.daily(
-                ts_code=ts_code,
-                start_date=(query.start_date or query.task.as_of_date).replace("-", ""),
-                end_date=(query.end_date or query.task.as_of_date).replace("-", ""),
-            ),
+            load_daily,
             "market",
         )
+        rows = (result.structured.get("market") or {}).get("rows") if result.structured else None
+        if result.status is Availability.AVAILABLE and isinstance(rows, list) and not rows:
+            return SourceResult(
+                "tushare",
+                Availability.DEGRADED,
+                error="market: empty response after 3 attempts",
+            )
+        return result
+
+    @staticmethod
+    def _ts_code(symbol: str, market: str | None) -> str:
+        if "." in symbol:
+            return symbol.upper()
+        suffix = (market or "").upper()
+        if suffix in {"SH", "SZ", "BJ"}:
+            return f"{symbol}.{suffix}"
+        return symbol

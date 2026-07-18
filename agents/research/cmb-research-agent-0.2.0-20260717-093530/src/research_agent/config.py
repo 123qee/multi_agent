@@ -61,7 +61,7 @@ class Settings:
             for host in os.getenv(
                 "PUBLIC_WEB_ALLOWED_HOSTS",
                 (
-                    "smic.com,sse.com.cn,cninfo.com.cn,csrc.gov.cn,gov.cn,miit.gov.cn,"
+                    "smic.com,byd.com,bydglobal.com,catl.com,sse.com.cn,szse.cn,bse.cn,cninfo.com.cn,csrc.gov.cn,gov.cn,miit.gov.cn,"
                     "ndrc.gov.cn,samr.gov.cn,court.gov.cn,spp.gov.cn,cnipa.gov.cn,"
                     "xinhuanet.com,people.com.cn,cctv.com,cs.com.cn,stcn.com,cnstock.com,"
                     "yicai.com,21jingji.com,jiemian.com,cls.cn,caixin.com,eastmoney.com,"
@@ -71,8 +71,10 @@ class Settings:
             ).split(",")
             if host.strip()
         )
-        public_crawling_approved = env_bool("PUBLIC_WEB_CRAWLING_APPROVED", False)
-        public_crawl_max = int(os.getenv("PUBLIC_WEB_CRAWL_MAX_DOCUMENTS", "8"))
+        # Project collaborators explicitly approved controlled crawling. HTTPS,
+        # host allowlists, robots and bounded rates remain mandatory.
+        public_crawling_approved = env_bool("PUBLIC_WEB_CRAWLING_APPROVED", True)
+        public_crawl_max = int(os.getenv("PUBLIC_WEB_CRAWL_MAX_DOCUMENTS", "12"))
         sources = {
             "mock": SourceSettings(enabled=env_bool("SOURCE_MOCK_ENABLED", False)),
             "local_server": SourceSettings(
@@ -136,8 +138,8 @@ class Settings:
             ),
             "policy_crawler": SourceSettings(
                 enabled=env_bool("SOURCE_POLICY_CRAWLER_ENABLED", True),
-                requests_per_minute=int(os.getenv("POLICY_CRAWLER_RPM", "6")),
-                allow_scraping=env_bool("POLICY_CRAWLING_APPROVED", False),
+                requests_per_minute=int(os.getenv("POLICY_CRAWLER_RPM", "3")),
+                allow_scraping=env_bool("POLICY_CRAWLING_APPROVED", True),
                 allowed_hosts=tuple(
                     host.strip().lower()
                     for host in os.getenv(
@@ -172,12 +174,12 @@ class Settings:
                 token=os.getenv("BAIDU_AI_SEARCH_API_KEY") or os.getenv("BAIDU_SEARCH_API_KEY"),
                 base_url=os.getenv("BAIDU_SEARCH_BASE_URL", "https://qianfan.baidubce.com"),
                 market_path=os.getenv("BAIDU_SEARCH_API_PATH", "/v2/ai_search/web_search"),
-                requests_per_minute=int(os.getenv("BAIDU_SEARCH_RPM", "12")),
+                requests_per_minute=int(os.getenv("BAIDU_SEARCH_RPM", "6")),
                 timeout_seconds=float(os.getenv("BAIDU_SEARCH_TIMEOUT_SECONDS", "30")),
                 allow_scraping=public_crawling_approved,
                 allowed_hosts=public_hosts,
                 max_documents=public_crawl_max,
-                max_queries=int(os.getenv("BAIDU_SEARCH_MAX_QUERIES", "24")),
+                max_queries=int(os.getenv("BAIDU_SEARCH_MAX_QUERIES", "8")),
             ),
             "bing_news_rss": SourceSettings(
                 enabled=env_bool("SOURCE_BING_NEWS_RSS_ENABLED", True),
@@ -186,7 +188,7 @@ class Settings:
                 allow_scraping=public_crawling_approved,
                 allowed_hosts=public_hosts,
                 max_documents=public_crawl_max,
-                max_queries=int(os.getenv("BING_NEWS_RSS_MAX_QUERIES", "12")),
+                max_queries=int(os.getenv("BING_NEWS_RSS_MAX_QUERIES", "6")),
             ),
         }
         return cls(

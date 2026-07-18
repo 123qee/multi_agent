@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 import uuid
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,8 @@ _DEFAULT_FIXTURE = _HERE / "fixtures" / "sample_research.json"
 
 _CHAIN_LEADERS = {
     "半导体": ["沪硅产业", "北方华创", "中微公司", "中芯国际", "华虹公司", "长电科技", "通富微电"],
+    "新能源汽车": ["赣锋锂业", "天齐锂业", "宁德时代", "亿纬锂能", "比亚迪", "长安汽车"],
+    "新能源车": ["赣锋锂业", "天齐锂业", "宁德时代", "亿纬锂能", "比亚迪", "长安汽车"],
 }
 _CHAIN_LEADER_SYMBOLS = {
     "半导体": {
@@ -35,6 +39,22 @@ _CHAIN_LEADER_SYMBOLS = {
         "长电科技": "600584",
         "通富微电": "002156",
     },
+    "新能源汽车": {
+        "赣锋锂业": "002460",
+        "天齐锂业": "002466",
+        "宁德时代": "300750",
+        "亿纬锂能": "300014",
+        "比亚迪": "002594",
+        "长安汽车": "000625",
+    },
+    "新能源车": {
+        "赣锋锂业": "002460",
+        "天齐锂业": "002466",
+        "宁德时代": "300750",
+        "亿纬锂能": "300014",
+        "比亚迪": "002594",
+        "长安汽车": "000625",
+    },
 }
 _CHAIN_STAGES = {
     "半导体": {
@@ -43,8 +63,143 @@ _CHAIN_STAGES = {
         "中游晶圆制造": ["中芯国际", "华虹公司"],
         "下游封装测试": ["长电科技", "通富微电"],
         "下游应用需求": ["消费电子", "汽车电子", "工业控制", "人工智能算力"],
-    }
+    },
+    "新能源汽车": {
+        "上游资源材料": ["锂", "镍", "钴", "石墨", "磷酸铁锂", "电解液", "隔膜"],
+        "中游核心部件": ["动力电池", "电驱", "电控", "汽车芯片", "热管理"],
+        "中游整车制造": ["乘用车", "商用车", "新能源整车"],
+        "下游基础设施与服务": ["充电桩", "换电", "储能", "汽车金融", "售后服务"],
+        "下游终端需求": ["国内零售", "出口", "网约车", "物流车", "公共交通"],
+    },
+    "新能源车": {
+        "上游资源材料": ["锂", "镍", "钴", "石墨", "磷酸铁锂", "电解液", "隔膜"],
+        "中游核心部件": ["动力电池", "电驱", "电控", "汽车芯片", "热管理"],
+        "中游整车制造": ["乘用车", "商用车", "新能源整车"],
+        "下游基础设施与服务": ["充电桩", "换电", "储能", "汽车金融", "售后服务"],
+        "下游终端需求": ["国内零售", "出口", "网约车", "物流车", "公共交通"],
+    },
 }
+
+_COMPANY_ALIASES = {
+    "中芯国际": ["SMIC", "Semiconductor Manufacturing International Corporation"],
+    "中芯国际集成电路制造有限公司": [
+        "中芯国际",
+        "SMIC",
+        "Semiconductor Manufacturing International Corporation",
+    ],
+    "比亚迪": ["BYD", "比亚迪股份", "比亚迪股份有限公司"],
+    "比亚迪股份有限公司": ["比亚迪", "BYD"],
+    "宁德时代": ["CATL", "宁德时代新能源科技", "宁德时代新能源科技股份有限公司"],
+    "宁德时代新能源科技股份有限公司": ["宁德时代", "CATL"],
+}
+
+_LISTED_IDENTITIES = {
+    "中芯国际": ("688981", "SH"),
+    "中芯国际集成电路制造有限公司": ("688981", "SH"),
+    "比亚迪": ("002594", "SZ"),
+    "比亚迪股份有限公司": ("002594", "SZ"),
+    "宁德时代": ("300750", "SZ"),
+    "宁德时代新能源科技股份有限公司": ("300750", "SZ"),
+}
+
+_INDUSTRY_QUESTIONS = {
+    "新能源汽车": [
+        "上游锂镍钴石墨及电池材料、中游动力电池与电驱电控、整车制造、充换电和终端需求的结构及龙头年报信息是什么？",
+        "近12个月原材料价格、电池价格、整车价格、销量、订单、库存、交付周期和结算账期如何传导？",
+        "近24个月资源材料、电池部件、整车与充换电环节的毛利率、净利率和ROE如何分布，利润是否过度集中？",
+        "上游材料供给与电池排产、电池产能与整车销量、整车库存与终端需求是否匹配？",
+        "供应商和客户连接、前五大集中度、主机厂与电池厂绑定关系及产业链协同情况如何？",
+        "关键矿产、先进电池材料、汽车芯片、海外贸易壁垒和供应链单一来源等断链风险有哪些？",
+        "近24个月购置税、以旧换新、双积分、动力电池回收、数据安全、出口和海外本地化政策如何影响各环节？",
+    ],
+    "新能源车": [
+        "上游锂镍钴石墨及电池材料、中游动力电池与电驱电控、整车制造、充换电和终端需求的结构及龙头年报信息是什么？",
+        "近12个月原材料价格、电池价格、整车价格、销量、订单、库存、交付周期和结算账期如何传导？",
+        "近24个月资源材料、电池部件、整车与充换电环节的毛利率、净利率和ROE如何分布，利润是否过度集中？",
+        "上游材料供给与电池排产、电池产能与整车销量、整车库存与终端需求是否匹配？",
+        "供应商和客户连接、前五大集中度、主机厂与电池厂绑定关系及产业链协同情况如何？",
+        "关键矿产、先进电池材料、汽车芯片、海外贸易壁垒和供应链单一来源等断链风险有哪些？",
+        "近24个月购置税、以旧换新、双积分、动力电池回收、数据安全、出口和海外本地化政策如何影响各环节？",
+    ],
+}
+
+_INDUSTRY_KEYWORDS = {
+    "新能源汽车": {
+        "materials": "锂 镍 钴 石墨 磷酸铁锂 正极 负极 电解液 隔膜",
+        "equipment": "锂电设备 电池产线 充电桩 换电站",
+        "manufacturing": "动力电池 电驱 电控 整车制造 产能利用率 排产",
+        "downstream": "乘用车 商用车 出口 充电 换电 销量 库存",
+        "bottleneck": "关键矿产 汽车芯片 电池材料 贸易壁垒 海外关税 单一来源",
+        "policy": "购置税 以旧换新 双积分 电池回收 数据安全 出口 海外本地化",
+    },
+    "新能源车": {
+        "materials": "锂 镍 钴 石墨 磷酸铁锂 正极 负极 电解液 隔膜",
+        "equipment": "锂电设备 电池产线 充电桩 换电站",
+        "manufacturing": "动力电池 电驱 电控 整车制造 产能利用率 排产",
+        "downstream": "乘用车 商用车 出口 充电 换电 销量 库存",
+        "bottleneck": "关键矿产 汽车芯片 电池材料 贸易壁垒 海外关税 单一来源",
+        "policy": "购置税 以旧换新 双积分 电池回收 数据安全 出口 海外本地化",
+    },
+}
+
+
+def _generic_industry_questions(industry: str) -> list[str]:
+    return [
+        f"「{industry}」上游资源与设备、中游制造、下游应用和服务的结构及龙头年报信息是什么？",
+        "近12个月上中下游价格、数量、库存、订单、交付周期和结算账期如何传导？",
+        "近24个月各环节毛利率、净利率和ROE如何分布，利润是否过度集中？",
+        "上游供给、中游产能与下游订单和终端需求是否匹配？",
+        "供应商和客户连接、前五大集中度及产业链协同情况如何？",
+        "关键资源、核心技术、单一来源和外部限制等断链风险有哪些？",
+        "近24个月产业政策、监管、补贴、税收和外部冲击如何影响各环节？",
+    ]
+
+
+@lru_cache(maxsize=1)
+def _tushare_identity_index() -> dict[str, tuple[str, str]]:
+    """Resolve common A-share names once; failures remain a safe no-op."""
+    token = os.getenv("TUSHARE_TOKEN")
+    if not token or os.getenv("SOURCE_TUSHARE_ENABLED", "true").lower() == "false":
+        return {}
+    try:
+        import tushare as ts  # type: ignore
+
+        frame = ts.pro_api(token).stock_basic(
+            exchange="",
+            list_status="L",
+            fields="ts_code,symbol,name,fullname",
+        )
+    except Exception:  # third-party auth/quota/network errors must not block task creation
+        return {}
+    output: dict[str, tuple[str, str]] = {}
+    if frame is None or not hasattr(frame, "iterrows"):
+        return output
+    for _, row in frame.iterrows():
+        ts_code = str(row.get("ts_code") or "")
+        symbol = str(row.get("symbol") or "")
+        if not symbol or "." not in ts_code:
+            continue
+        market = ts_code.rsplit(".", 1)[-1].upper()
+        for key in (row.get("name"), row.get("fullname")):
+            name = str(key or "").strip()
+            if name:
+                output[name] = (symbol, market)
+    return output
+
+
+def _listed_identity(name: str) -> tuple[str, str] | None:
+    if name in _LISTED_IDENTITIES:
+        return _LISTED_IDENTITIES[name]
+    raw = os.getenv("RESEARCH_ENTERPRISE_IDENTITIES_JSON", "").strip()
+    if raw:
+        try:
+            configured = json.loads(raw)
+            item = configured.get(name) if isinstance(configured, dict) else None
+            if isinstance(item, dict) and item.get("symbol") and item.get("market"):
+                return str(item["symbol"]), str(item["market"]).upper()
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return _tushare_identity_index().get(name)
 
 if str(_LIB) not in sys.path:
     sys.path.insert(0, str(_LIB))
@@ -80,10 +235,13 @@ class ResearchAgent:
         use_llm: bool = True,
         fixture_path: str | Path | None = None,
         offline: bool | None = None,
-        time_budget_seconds: int = 90,
+        time_budget_seconds: int | None = None,
     ) -> None:
         self.use_llm = use_llm
-        self.time_budget_seconds = time_budget_seconds
+        self.time_budget_seconds = max(
+            120,
+            int(time_budget_seconds or os.getenv("RESEARCH_TIME_BUDGET_SECONDS", "600")),
+        )
         # 默认走 fixture/本地稳数据；设 RESEARCH_LIVE=1 才启用外网实时源
         if offline is None:
             live = os.getenv("RESEARCH_LIVE", "").strip().lower() in {
@@ -201,15 +359,10 @@ class ResearchAgent:
                 "subject_type": "industry",
                 "subject": project.industry_chain,
                 "subject_id": f"industry:{project.industry_chain}",
-                "research_questions": [
-                    f"「{project.industry_chain}」上游材料和设备、中游设计制造、下游封测与应用的结构及龙头年报信息是什么？",
-                    "近12个月上中下游价格、出货量、交付周期和结算账期如何传导？",
-                    "近24个月各环节毛利率、净利率和ROE如何分布，利润是否过度集中？",
-                    "产能利用率、扩产、库存、订单和下游需求是否匹配？",
-                    "供应商和客户连接、前五大集中度及产业链协同情况如何？",
-                    "光刻机、EDA、核心IP、特种材料和出口管制等断链风险有哪些？",
-                    "近24个月产业政策、监管、补贴、税收和外部制裁如何影响各环节？",
-                ],
+                "research_questions": _INDUSTRY_QUESTIONS.get(
+                    project.industry_chain,
+                    _generic_industry_questions(project.industry_chain),
+                ),
                 "as_of_date": today,
                 "depth": "scan" if self.offline else "standard",
                 "allowed_source_groups": [
@@ -221,7 +374,7 @@ class ResearchAgent:
                     "news_sentiment",
                 ],
                 "time_budget_seconds": self.time_budget_seconds,
-                "document_budget": 50 if self.offline else 300,
+                "document_budget": 50 if self.offline else 400,
                 "output_template": "industry_standard",
                 "force_refresh": False,
                 "source_parameters": {
@@ -231,6 +384,9 @@ class ResearchAgent:
                         "chain_leaders": chain_leaders,
                         "chain_stages": _CHAIN_STAGES.get(project.industry_chain, {}),
                         "chain_leader_symbols": _CHAIN_LEADER_SYMBOLS.get(
+                            project.industry_chain, {}
+                        ),
+                        "industry_keywords": _INDUSTRY_KEYWORDS.get(
                             project.industry_chain, {}
                         ),
                         "max_age_days": 730,
@@ -250,18 +406,8 @@ class ResearchAgent:
             enterprises = ["示例集成电路企业"]
 
         for i, name in enumerate(enterprises, start=1):
-            aliases = {
-                "中芯国际": ["SMIC", "Semiconductor Manufacturing International Corporation"],
-                "中芯国际集成电路制造有限公司": [
-                    "中芯国际",
-                    "SMIC",
-                    "Semiconductor Manufacturing International Corporation",
-                ],
-            }.get(name, [])
-            listed_identity = {
-                "中芯国际": ("688981", "SH"),
-                "中芯国际集成电路制造有限公司": ("688981", "SH"),
-            }.get(name)
+            aliases = _COMPANY_ALIASES.get(name, [])
+            listed_identity = _listed_identity(name)
             tasks.append(
                 {
                     "task_id": f"{rid}-company-{i:02d}",
@@ -295,9 +441,9 @@ class ResearchAgent:
                         "news_sentiment",
                     ],
                     "time_budget_seconds": max(
-                        30, self.time_budget_seconds // max(1, len(enterprises))
+                        240, self.time_budget_seconds // max(1, len(enterprises))
                     ),
-                    "document_budget": 40 if self.offline else 200,
+                    "document_budget": 40 if self.offline else 250,
                     "output_template": "company_standard",
                     "force_refresh": False,
                     "source_parameters": {

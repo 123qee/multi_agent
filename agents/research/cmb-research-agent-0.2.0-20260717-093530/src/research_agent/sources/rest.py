@@ -134,6 +134,12 @@ class ItickSource(ConfiguredRestSource):
             **kwargs,
         )
 
+    def _market_params(self, query: DataQuery) -> dict[str, Any]:
+        market = (query.market or "").upper()
+        if market in {"SH", "SZ", "BJ"}:
+            return {"region": "CN", "exchange": market, "code": query.symbol}
+        return {"region": market, "code": query.symbol}
+
 
 class OpenBBSource(ConfiguredRestSource):
     def __init__(self, **kwargs: Any) -> None:

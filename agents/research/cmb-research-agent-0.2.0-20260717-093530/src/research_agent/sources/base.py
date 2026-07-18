@@ -48,6 +48,7 @@ class DataQuery:
     fields: tuple[str, ...] = ()
     limit: int = 100
     search_queries: tuple[dict[str, str], ...] = ()
+    deadline_monotonic: float | None = None
 
 
 @dataclass
