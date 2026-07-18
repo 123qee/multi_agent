@@ -27,6 +27,9 @@ class ApiClientConfig:
     default_headers: dict[str, str] = field(default_factory=dict)
     require_https: bool = True
     max_response_bytes: int = 10_000_000
+    # Search endpoints often use POST for a read-only query. Keep this opt-in so
+    # transactional POST APIs are never retried implicitly.
+    retry_post_on_transport_error: bool = False
 
     def __post_init__(self) -> None:
         parsed = urllib.parse.urlparse(self.base_url)
@@ -117,9 +120,9 @@ class ApiClient:
                 last_error = ApiClientError(
                     f"API HTTP {exc.code}", status_code=exc.code, retryable=retryable
                 )
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as exc:
                 last_error = ApiClientError(
-                    f"API network error: {type(exc).__name__}", retryable=True
+                    f"API network error: {self._network_error_type(exc)}", retryable=True
                 )
             if attempt < self.config.max_retries and last_error and last_error.retryable:
                 time.sleep(self.config.backoff_seconds * (2**attempt))
@@ -149,7 +152,12 @@ class ApiClient:
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             request_headers["Content-Type"] = "application/json"
-        attempts = self.config.max_retries + 1 if method == "GET" else 1
+        attempts = (
+            self.config.max_retries + 1
+            if method == "GET"
+            or (method == "POST" and self.config.retry_post_on_transport_error)
+            else 1
+        )
         last_error: ApiClientError | None = None
         for attempt in range(attempts):
             started = time.monotonic()
@@ -181,9 +189,9 @@ class ApiClient:
                 last_error = ApiClientError(
                     f"API HTTP {exc.code}", status_code=exc.code, retryable=retryable
                 )
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as exc:
                 last_error = ApiClientError(
-                    f"API network error: {type(exc).__name__}", retryable=True
+                    f"API network error: {self._network_error_type(exc)}", retryable=True
                 )
             if attempt + 1 < attempts and last_error and last_error.retryable:
                 time.sleep(self.config.backoff_seconds * (2**attempt))
@@ -209,4 +217,10 @@ class ApiClient:
     def _safe_url(url: str) -> str:
         parsed = urllib.parse.urlparse(url)
         return urllib.parse.urlunparse(parsed._replace(query="", fragment=""))
+
+    @staticmethod
+    def _network_error_type(exc: BaseException) -> str:
+        """Expose only the transport exception class, never a URL or credential."""
+        reason = getattr(exc, "reason", None)
+        return type(reason if isinstance(reason, BaseException) else exc).__name__
 

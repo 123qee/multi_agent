@@ -132,7 +132,17 @@ class SourceRegistry:
             )
         if not self._acquire_rate_slot(source_id):
             return SourceResult(source_id, Availability.RATE_LIMITED, error="local rate limit")
-        result = source.fetch(query)
+        try:
+            result = source.fetch(query)
+        except Exception as exc:  # noqa: BLE001 - source boundary must isolate providers
+            # Never allow one vendor's TLS/SDK/parser failure to abort later
+            # keyword sources. Keep the error safe: exception messages may
+            # contain request URLs, account names or vendor payload fragments.
+            result = SourceResult(
+                source_id,
+                Availability.TEMPORARILY_UNAVAILABLE,
+                error=f"source execution failed: {type(exc).__name__}",
+            )
         self._record_result(source_id, result.status)
         return result
 
