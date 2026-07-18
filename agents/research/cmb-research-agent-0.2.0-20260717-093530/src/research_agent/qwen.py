@@ -74,6 +74,9 @@ class QwenGateway:
         except urllib.error.HTTPError as exc:
             safe_message = exc.read(1000).decode("utf-8", errors="replace")
             raise RuntimeError(f"Qwen API HTTP {exc.code}: {safe_message}") from exc
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as exc:
+            # 检索规划 HyDE 依赖本网关；传输层失败应转为 RuntimeError，避免整次 research 中断
+            raise RuntimeError(f"Qwen API network error: {exc}") from exc
         if style == "chat_completions":
             choices = body.get("choices", [])
             first = choices[0] if choices and isinstance(choices[0], dict) else {}

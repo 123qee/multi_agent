@@ -290,7 +290,8 @@ class QueryPlanner:
             if text.startswith("```"):
                 text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
             payload = json.loads(text)
-        except (RuntimeError, json.JSONDecodeError, TypeError):
+        except (RuntimeError, json.JSONDecodeError, TypeError, OSError, ValueError):
+            # OSError 覆盖 URLError/超时等，HyDE 失败时回退规则查询，不阻断检索
             return []
         output = [
             {"strategy": "query_rewrite", "query": str(value)}
