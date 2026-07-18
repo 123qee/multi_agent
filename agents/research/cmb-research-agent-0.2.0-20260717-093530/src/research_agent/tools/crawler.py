@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import ssl
 import time
 import urllib.error
@@ -24,6 +25,8 @@ class CrawlPolicy:
     min_interval_seconds: float = 1.0
     respect_robots: bool = True
     require_https: bool = True
+    allow_subdomains: bool = False
+    allow_pdf: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,7 @@ class PolicyCrawler:
     def fetch(self, url: str) -> CrawledDocument:
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or "").lower()
-        if host not in self.policy.allowed_hosts:
+        if not self._host_allowed(host):
             raise CrawlBlocked(f"host is not allowlisted: {host}")
         if self.policy.require_https and parsed.scheme.lower() != "https":
             raise CrawlBlocked("HTTPS is required")
@@ -110,10 +113,13 @@ class PolicyCrawler:
                 context=ssl.create_default_context(),
             ) as response:
                 final = urllib.parse.urlparse(response.geturl())
-                if (final.hostname or "").lower() not in self.policy.allowed_hosts:
+                if not self._host_allowed((final.hostname or "").lower()):
                     raise CrawlBlocked("redirect left the host allowlist")
                 content_type = response.headers.get_content_type()
-                if content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                allowed_types = {"text/html", "application/xhtml+xml", "text/plain"}
+                if self.policy.allow_pdf:
+                    allowed_types.add("application/pdf")
+                if content_type not in allowed_types:
                     raise CrawlBlocked(f"unsupported content type: {content_type}")
                 raw = response.read(self.policy.max_bytes + 1)
                 if len(raw) > self.policy.max_bytes:
@@ -127,7 +133,9 @@ class PolicyCrawler:
             decoded = raw.decode(charset, errors="replace")
         except LookupError:
             decoded = raw.decode("utf-8", errors="replace")
-        if content_type == "text/plain":
+        if content_type == "application/pdf":
+            title, text = self._pdf_text(raw)
+        elif content_type == "text/plain":
             title, text = "", decoded.strip()
         else:
             parser = _TextExtractor()
@@ -141,6 +149,32 @@ class PolicyCrawler:
             retrieved_at_epoch=time.time(),
             sha256=hashlib.sha256(raw).hexdigest(),
         )
+
+    def _host_allowed(self, host: str) -> bool:
+        if host in self.policy.allowed_hosts:
+            return True
+        if not self.policy.allow_subdomains:
+            return False
+        return any(host.endswith("." + allowed) for allowed in self.policy.allowed_hosts)
+
+    @staticmethod
+    def _pdf_text(raw: bytes) -> tuple[str, str]:
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except ImportError as exc:
+            raise CrawlBlocked("PDF extraction requires pypdf") from exc
+        try:
+            reader = PdfReader(io.BytesIO(raw))
+            title = str((reader.metadata or {}).get("/Title") or "").strip()
+            parts: list[str] = []
+            for page in reader.pages[:200]:
+                parts.append(page.extract_text() or "")
+            text = "\n".join(part.strip() for part in parts if part.strip())
+        except Exception as exc:  # pypdf exposes several parser-specific exceptions
+            raise CrawlBlocked(f"PDF extraction failed: {type(exc).__name__}") from exc
+        if not text:
+            raise CrawlBlocked("PDF contains no extractable text")
+        return title, text
 
     def _can_fetch(self, parsed: urllib.parse.ParseResult) -> bool:
         origin = f"{parsed.scheme}://{parsed.netloc}"

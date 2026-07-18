@@ -17,7 +17,7 @@ from .local_server import LocalServerSource
 from .official import NbsOfficialSource, OfficialPolicySource, SmmOfficialSource
 from .python_libs import AkshareSource, EfinanceSource, TushareSource
 from .rest import ExperimentalVendorSource, ItickSource, OpenBBSource
-from .search import SearchApiSource
+from .search import BingNewsRssSource, SearchApiSource
 
 
 def _is_intranet_host(url_or_host: str | None) -> bool:
@@ -261,7 +261,7 @@ def build_default_registry(settings: Settings, fixture_path: Path | None = None)
     ):
         registry.register(_with_tier(source, 2), rpm)
 
-    for source_id in ("brave_search", "tavily_search"):
+    for source_id in ("brave_search", "tavily_search", "baidu_search"):
         source_cfg = cfg.get(source_id)
         if source_cfg is None:
             continue
@@ -272,11 +272,33 @@ def build_default_registry(settings: Settings, fixture_path: Path | None = None)
                     enabled=source_cfg.enabled,
                     token=source_cfg.token,
                     timeout_seconds=source_cfg.timeout_seconds,
+                    crawl_public_pages=source_cfg.allow_scraping,
+                    crawl_allowed_hosts=source_cfg.allowed_hosts,
+                    crawl_max_documents=source_cfg.max_documents,
+                    max_queries=source_cfg.max_queries,
+                    base_url=source_cfg.base_url,
+                    api_path=source_cfg.market_path,
                 ),
                 2,
             ),
             source_cfg.requests_per_minute,
         )
+
+    bing_cfg = cfg["bing_news_rss"]
+    registry.register(
+        _with_tier(
+            BingNewsRssSource(
+                enabled=bing_cfg.enabled,
+                timeout_seconds=bing_cfg.timeout_seconds,
+                max_queries=bing_cfg.max_queries,
+                crawl_public_pages=bing_cfg.allow_scraping,
+                crawl_allowed_hosts=bing_cfg.allowed_hosts,
+                crawl_max_documents=bing_cfg.max_documents,
+            ),
+            2,
+        ),
+        bing_cfg.requests_per_minute,
+    )
 
     for source_id, display_name in (("xtick", "XTick"), ("quantdash", "QuantDash")):
         source_cfg = cfg[source_id]

@@ -100,7 +100,12 @@ class ResearchWorkflow:
         # 按 network_tier 顺序执行：本地 → 内网 → 外网
         selected_sources = self.registry.select(query)
         if any(
-            source.profile.source_id in {"brave_search", "tavily_search"}
+            source.profile.source_id in {
+                "brave_search",
+                "tavily_search",
+                "baidu_search",
+                "bing_news_rss",
+            }
             for source in selected_sources
         ):
             query = replace(
@@ -146,6 +151,8 @@ class ResearchWorkflow:
 
         all_evidence, retrieval_report = self.retrieval_cleaner.clean(task, all_evidence)
         retrieval_report["query_plan"] = list(query.search_queries)
+        discovery_groups, validated_evidence_groups = self._evidence_groups(all_evidence)
+        completed_groups = set(structured_by_group) | validated_evidence_groups
 
         claims = claims_from_evidence(task.subject, task.as_of_date, all_evidence)
         policy_items = self._policies(structured_by_group)
@@ -161,11 +168,14 @@ class ResearchWorkflow:
         company_profile = self._company_profile(task, structured_by_group, all_evidence)
         settlement_metrics = self._settlement_metrics(task)
         policies = policy_items
-        data_gaps = self._data_gaps(groups, structured_by_group, settlement_metrics)
+        data_gaps = self._data_gaps(groups, completed_groups, settlement_metrics)
         broker_coverage = self._broker_coverage(structured_by_group)
         industry_chain, enterprise_chain, audit_materials = build_supply_chain_outputs(
             task, all_evidence
         )
+        information_coverage = self._information_coverage(task, all_evidence)
+        retrieval_report["information_coverage"] = information_coverage
+        audit_materials["information_coverage"] = information_coverage
         internal_value = task.source_parameters.get("internal_customer_value_score")
         evaluation = self.evaluation_coordinator.run(
             industry_chain,
@@ -180,7 +190,6 @@ class ResearchWorkflow:
             "orchestration_version": evaluation["orchestration_version"],
             "audit_result": evaluation["audit_agent"],
         }
-        completed_groups = set(structured_by_group)
         status = TaskStatus.COMPLETED if groups <= completed_groups else TaskStatus.PARTIAL
         if not all_evidence and not structured_by_group:
             status = TaskStatus.FAILED
@@ -208,7 +217,13 @@ class ResearchWorkflow:
             evidence=all_evidence,
             claims=claims,
             source_runs=source_runs,
-            source_coverage=self._source_coverage(groups, source_runs, structured_by_group),
+            source_coverage=self._source_coverage(
+                groups,
+                source_runs,
+                structured_by_group,
+                discovery_groups,
+                validated_evidence_groups,
+            ),
             broker_report_coverage=broker_coverage,
             conflicts=self._conflicts(claims),
             data_gaps=data_gaps,
@@ -347,11 +362,39 @@ class ResearchWorkflow:
     @staticmethod
     def _broker_coverage(structured: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
         reports: list[dict[str, Any]] = []
+
+        def collect(payload: Any) -> None:
+            if isinstance(payload, list):
+                for item in payload:
+                    if isinstance(item, dict):
+                        reports.append(item)
+                return
+            if not isinstance(payload, dict):
+                return
+            for key in ("items", "rows"):
+                if isinstance(payload.get(key), list):
+                    collect(payload[key])
+            if isinstance(payload.get("parts"), list):
+                for part in payload["parts"]:
+                    collect(part)
+
         for payload in structured.get("broker_report", []):
-            items = payload.get("items") if isinstance(payload, dict) else None
-            if isinstance(items, list):
-                reports.extend(items)
-        institutions = sorted({str(item.get("institution")) for item in reports if item.get("institution")})
+            collect(payload)
+        unique: dict[tuple[str, ...], dict[str, Any]] = {}
+        for item in reports:
+            key = tuple(
+                str(item.get(field) or "")
+                for field in ("报告PDF链接", "url", "报告名称", "title", "机构", "institution", "日期")
+            )
+            unique.setdefault(key, item)
+        reports = list(unique.values())
+        institutions = sorted(
+            {
+                str(item.get("institution") or item.get("机构") or item.get("证券公司"))
+                for item in reports
+                if item.get("institution") or item.get("机构") or item.get("证券公司")
+            }
+        )
         return {
             "report_count": len(reports),
             "institution_count": len(institutions),
@@ -360,15 +403,207 @@ class ResearchWorkflow:
         }
 
     @staticmethod
+    def _information_coverage(task: ResearchTask, evidence: list[Any]) -> dict[str, Any]:
+        if task.subject_type is SubjectType.COMPANY:
+            specifications = {
+                "basic_information": (1, "current"),
+                "financial_and_annual_metrics": (20, "latest_24_months"),
+                "annual_reports": (1, "latest_24_months"),
+                "broker_reports": (10, "latest_24_months"),
+                "news_sentiment": (20, "latest_12_months"),
+                "risk_events": (5, "latest_12_months"),
+                "policy_regulation": (3, "latest_24_months_or_effective_basis"),
+                "patent_technology": (3, "latest_24_months"),
+                "qualification": (1, "current"),
+                "chain_position": (5, "latest_24_months"),
+                "operating_performance": (5, "latest_24_months"),
+                "settlement_term_proxies": (2, "latest_24_months"),
+                "counterparty_concentration": (2, "latest_24_months"),
+                "bottleneck_exposure": (3, "latest_12_months"),
+            }
+        else:
+            specifications = {
+                "industry_articles": (30, "latest_12_months"),
+                "upstream_materials": (5, "latest_24_months"),
+                "upstream_equipment": (5, "latest_24_months"),
+                "midstream_manufacturing": (5, "latest_24_months"),
+                "downstream_demand": (5, "latest_24_months"),
+                "transmission_efficiency": (5, "latest_24_months"),
+                "value_distribution": (5, "latest_24_months"),
+                "supply_demand_matching": (5, "latest_24_months"),
+                "enterprise_collaboration": (5, "latest_24_months"),
+                "chain_break_risk": (5, "latest_12_months"),
+                "external_environment": (5, "latest_24_months_or_effective_basis"),
+                "leader_annual_reports": (8, "latest_24_months"),
+            }
+        counters = {
+            key: {"discovered_count": 0, "validated_count": 0, "evidence_ids": []}
+            for key in specifications
+        }
+
+        def add(key: str, item: Any, amount: int, validated: bool) -> None:
+            if key not in counters or amount <= 0:
+                return
+            counters[key]["discovered_count"] += amount
+            if validated:
+                counters[key]["validated_count"] += amount
+            evidence_id = str(getattr(item, "evidence_id", "") or "")
+            if evidence_id and evidence_id not in counters[key]["evidence_ids"]:
+                counters[key]["evidence_ids"].append(evidence_id)
+
+        for item in evidence:
+            metadata = item.metadata if isinstance(item.metadata, dict) else {}
+            group = str(metadata.get("group") or "")
+            strategy = str(metadata.get("query_strategy") or "")
+            rows = metadata.get("rows")
+            row_count = len(rows) if isinstance(rows, list) else 1
+            is_candidate = bool(metadata.get("retrieval_candidate"))
+            validated = not is_candidate or bool(metadata.get("fulltext_verified"))
+            title = str(getattr(item, "title", "") or "")
+
+            if task.subject_type is SubjectType.COMPANY:
+                if group == "business_registry":
+                    add("basic_information", item, row_count, validated)
+                if group == "financial" and "年报公告" not in title:
+                    add("financial_and_annual_metrics", item, row_count, validated)
+                if "年报公告" in title or strategy in {"annual_report", "exchange_filing"}:
+                    add("annual_reports", item, row_count, validated)
+                if group == "broker_report":
+                    add("broker_reports", item, row_count, validated)
+                if group == "news_sentiment":
+                    add("news_sentiment", item, row_count, validated)
+                if group == "risk":
+                    add("risk_events", item, row_count, validated)
+                if group == "policy":
+                    add("policy_regulation", item, row_count, validated)
+                if group == "patent":
+                    add("patent_technology", item, row_count, validated)
+                if group == "qualification":
+                    add("qualification", item, row_count, validated)
+                strategy_map = {
+                    "company_chain_position": "chain_position",
+                    "company_operating": "operating_performance",
+                    "company_settlement_proxy": "settlement_term_proxies",
+                    "company_concentration": "counterparty_concentration",
+                    "company_bottleneck": "bottleneck_exposure",
+                }
+                if strategy in strategy_map:
+                    add(strategy_map[strategy], item, row_count, validated)
+                if group == "financial" and isinstance(rows, list):
+                    proxy_rows = [
+                        row
+                        for row in rows
+                        if isinstance(row, dict)
+                        and str(row.get("metric_name") or "")
+                        in {
+                            "receive_accounts_turnover_days",
+                            "inventory_turnover_days",
+                            "business_cycle",
+                        }
+                    ]
+                    add("settlement_term_proxies", item, len(proxy_rows), validated)
+            else:
+                if group in {"news_sentiment", "market"} and item.source_id in {
+                    "baidu_search",
+                    "brave_search",
+                    "tavily_search",
+                    "bing_news_rss",
+                }:
+                    add("industry_articles", item, row_count, validated)
+                strategy_map = {
+                    "chain_stage_material": "upstream_materials",
+                    "chain_stage_equipment": "upstream_equipment",
+                    "chain_stage_manufacturing": "midstream_manufacturing",
+                    "chain_stage_downstream": "downstream_demand",
+                    "industry_transmission": "transmission_efficiency",
+                    "industry_value_distribution": "value_distribution",
+                    "industry_supply_demand": "supply_demand_matching",
+                    "industry_collaboration": "enterprise_collaboration",
+                    "industry_bottleneck": "chain_break_risk",
+                    "industry_external_environment": "external_environment",
+                }
+                if strategy in strategy_map:
+                    add(strategy_map[strategy], item, row_count, validated)
+                if "产业链龙头年报公告" in title:
+                    add("leader_annual_reports", item, row_count, validated)
+                    if "沪硅产业" in title:
+                        add("upstream_materials", item, row_count, validated)
+                    if "北方华创" in title or "中微公司" in title:
+                        add("upstream_equipment", item, row_count, validated)
+                    if "中芯国际" in title or "华虹公司" in title:
+                        add("midstream_manufacturing", item, row_count, validated)
+                    if "长电科技" in title or "通富微电" in title:
+                        add("downstream_demand", item, row_count, validated)
+
+        requirements: list[dict[str, Any]] = []
+        for key, (minimum, time_window) in specifications.items():
+            row = counters[key]
+            validated_count = int(row["validated_count"])
+            status = (
+                "sufficient"
+                if validated_count >= minimum
+                else "partial"
+                if row["discovered_count"] > 0
+                else "missing"
+            )
+            requirements.append(
+                {
+                    "requirement": key,
+                    "minimum_materials": minimum,
+                    "time_window": time_window,
+                    "discovered_count": row["discovered_count"],
+                    "validated_count": validated_count,
+                    "status": status,
+                    "evidence_ids": row["evidence_ids"],
+                }
+            )
+        return {
+            "output_focus": "information_and_evidence_not_scoring",
+            "subject": task.subject,
+            "as_of_date": task.as_of_date,
+            "requirements": requirements,
+            "missing_or_partial": [
+                row["requirement"] for row in requirements if row["status"] != "sufficient"
+            ],
+            "settlement_note": (
+                "结算账期仅使用年报应收应付及周转指标作为行外代理；没有行内结算授权时不得推断真实结算交易。"
+                if task.subject_type is SubjectType.COMPANY
+                else "行业账期来自公开年报代理指标，不等同于行内结算流水。"
+            ),
+        }
+
+    @staticmethod
+    def _evidence_groups(evidence: list[Any]) -> tuple[set[str], set[str]]:
+        """Separate search discovery leads from evidence that can close a data gap."""
+        discovered: set[str] = set()
+        validated: set[str] = set()
+        for item in evidence:
+            metadata = item.metadata if isinstance(item.metadata, dict) else {}
+            group = metadata.get("group")
+            if not isinstance(group, str) or not group:
+                continue
+            discovered.add(group)
+            is_candidate = bool(metadata.get("retrieval_candidate"))
+            if not is_candidate or bool(metadata.get("fulltext_verified")):
+                validated.add(group)
+        return discovered, validated
+
+    @staticmethod
     def _source_coverage(
         groups: frozenset[str],
         runs: list[SourceRun],
         structured: dict[str, list[dict[str, Any]]],
+        discovery_groups: set[str],
+        validated_evidence_groups: set[str],
     ) -> dict[str, Any]:
+        completed_groups = set(structured) | validated_evidence_groups
         return {
             "planned_groups": sorted(groups),
-            "completed_groups": sorted(structured),
-            "missing_groups": sorted(groups - set(structured)),
+            "structured_groups": sorted(structured),
+            "discovery_groups": sorted(discovery_groups),
+            "validated_evidence_groups": sorted(validated_evidence_groups),
+            "completed_groups": sorted(completed_groups),
+            "missing_groups": sorted(groups - completed_groups),
             "source_count": len(runs),
             "available_source_count": sum(run.status is Availability.AVAILABLE for run in runs),
         }
@@ -376,12 +611,12 @@ class ResearchWorkflow:
     @staticmethod
     def _data_gaps(
         groups: frozenset[str],
-        structured: dict[str, list[dict[str, Any]]],
+        completed_groups: set[str],
         settlement: dict[str, FieldValue],
     ) -> list[dict[str, Any]]:
         gaps = [
             {"group": group, "reason": MissingReason.SOURCE_UNAVAILABLE.value}
-            for group in sorted(groups - set(structured))
+            for group in sorted(groups - completed_groups)
         ]
         if any(item.permission_status is Availability.UNAUTHORIZED for item in settlement.values()):
             gaps.append({"group": "settlement", "reason": MissingReason.UNAUTHORIZED.value})

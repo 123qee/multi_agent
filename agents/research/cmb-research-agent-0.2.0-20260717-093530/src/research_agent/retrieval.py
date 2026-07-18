@@ -103,7 +103,9 @@ class QueryPlanner:
         retrieval = task.source_parameters.get("retrieval", {})
         if qwen and qwen.enabled and retrieval.get("enable_hyde", True):
             plans.extend(self._llm_plan(task, qwen))
-        max_queries = int(retrieval.get("max_queries", 24))
+        # 保留原有顺序后再追加广域查询，避免垂直站点成为检索边界。
+        plans.extend(self._broad_web_queries(task))
+        max_queries = int(retrieval.get("max_queries", 40))
         return self._dedupe(plans)[:max(1, min(max_queries, 60))]
 
     @staticmethod
@@ -126,6 +128,150 @@ class QueryPlanner:
             {"strategy": "step_back", "query": f'"{subject}" {dimension}'}
             for dimension in dimensions
         ]
+
+    @staticmethod
+    def _broad_web_queries(task: ResearchTask) -> list[dict[str, str]]:
+        """广域网页召回；不限定单一站点，原有垂直搜索仍先执行。"""
+        subject = task.subject
+        current_year = task.as_of_date[:4]
+        queries = [
+            {
+                "strategy": "company_official",
+                "query": f'"{subject}" 官网 投资者关系 公司公告 社会责任',
+            },
+            {
+                "strategy": "media",
+                "query": f'"{subject}" 最新 新闻 报道 采访 经营动态',
+            },
+            {
+                "strategy": "financial",
+                "query": f'"{subject}" 营收 净利润 毛利率 资本开支 产能利用率 订单',
+            },
+            {
+                "strategy": "regulation",
+                "query": f'"{subject}" 法律 法规 政策 监管 问询 处罚 合规',
+            },
+            {
+                "strategy": "legal_case",
+                "query": f'"{subject}" 诉讼 仲裁 被执行人 裁判文书 行政处罚',
+            },
+            {
+                "strategy": "technology",
+                "query": f'"{subject}" 专利 论文 研发投入 技术路线 工艺 节点',
+            },
+            {
+                "strategy": "supply_chain",
+                "query": f'"{subject}" 上游 下游 供应商 客户 国产替代 供应链 风险',
+            },
+            {
+                "strategy": "qualification",
+                "query": f'"{subject}" 资质 认证 许可 荣誉 绿色工厂 专精特新',
+            },
+            {
+                "strategy": "negative_check",
+                "query": f'"{subject}" 负面 舆情 事故 违约 制裁 出口管制 数据安全',
+            },
+            {
+                "strategy": "international",
+                "query": f'"{subject}" Reuters Bloomberg Nikkei sanctions supply chain',
+            },
+        ]
+        if task.subject_type.value == "company":
+            queries.extend(
+                [
+                    {
+                        "strategy": "company_chain_position",
+                        "query": f'"{subject}" 产业链地位 上游供应商 下游客户 晶圆代工 市场份额 {current_year}',
+                    },
+                    {
+                        "strategy": "company_operating",
+                        "query": f'"{subject}" 产能利用率 晶圆出货 订单 资本开支 毛利率 营收增长 {current_year}',
+                    },
+                    {
+                        "strategy": "company_settlement_proxy",
+                        "query": f'"{subject}" 应收账款 应付账款 周转天数 合同负债 账期 年报',
+                    },
+                    {
+                        "strategy": "company_concentration",
+                        "query": f'"{subject}" 前五大客户 前五大供应商 客户集中度 供应商集中度 年报',
+                    },
+                    {
+                        "strategy": "company_bottleneck",
+                        "query": f'"{subject}" 出口管制 制裁 关键设备 光刻机 EDA 供应链中断 {current_year}',
+                    },
+                    {
+                        "strategy": "annual_report",
+                        "query": f'"{subject}" 年度报告 OR 年报 OR 半年度报告 filetype:pdf',
+                    },
+                    {
+                        "strategy": "exchange_filing",
+                        "query": f'"{subject}" site:sse.com.cn OR site:cninfo.com.cn 年报 公告',
+                    },
+                ]
+            )
+        else:
+            queries.extend(
+                [
+                    {
+                        "strategy": "chain_leaders",
+                        "query": f'"{subject}" 上游 中游 下游 环节 龙头企业 产业链图谱',
+                    },
+                    {
+                        "strategy": "leader_filings",
+                        "query": f'"{subject}" 龙头企业 年报 产能 订单 毛利率 资本开支',
+                    },
+                    {
+                        "strategy": "chain_stage_material",
+                        "query": f'"{subject}" 上游材料 硅片 光刻胶 特气 靶材 价格 产能 库存 {current_year}',
+                    },
+                    {
+                        "strategy": "chain_stage_equipment",
+                        "query": f'"{subject}" 上游设备 光刻 刻蚀 薄膜沉积 国产化 交付周期 {current_year}',
+                    },
+                    {
+                        "strategy": "chain_stage_manufacturing",
+                        "query": f'"{subject}" 芯片设计 晶圆制造 产能利用率 订单 报价 {current_year}',
+                    },
+                    {
+                        "strategy": "chain_stage_downstream",
+                        "query": f'"{subject}" 封装测试 消费电子 汽车 工业 AI 需求 出货 库存 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_transmission",
+                        "query": f'"{subject}" 价格传导 数量传导 晶圆报价 出货量 设备交付周期 结算账期 应收账款周转天数 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_value_distribution",
+                        "query": f'"{subject}" 材料 设备 设计 制造 封测 毛利率 净利率 ROE 利润分布 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_supply_demand",
+                        "query": f'"{subject}" 产能利用率 扩产 库存 订单 交期 出货量 供需匹配 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_collaboration",
+                        "query": f'"{subject}" 供应商 客户 前五大 集中度 产业链协同 交易网络 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_bottleneck",
+                        "query": f'"{subject}" 卡脖子 光刻机 EDA IP 特种材料 出口管制 断链风险 {current_year}',
+                    },
+                    {
+                        "strategy": "industry_external_environment",
+                        "query": f'"{subject}" 工信部 发改委 财政部 税收 补贴 监管 政策 出口管制 制裁 {current_year}',
+                    },
+                ]
+            )
+            retrieval = task.source_parameters.get("retrieval", {})
+            leaders = retrieval.get("chain_leaders", [])
+            for leader in [str(item).strip() for item in leaders if str(item).strip()][:12]:
+                queries.append(
+                    {
+                        "strategy": "leader_annual_report",
+                        "query": f'"{leader}" "{subject}" 年度报告 OR 年报 filetype:pdf',
+                    }
+                )
+        return queries
 
     @staticmethod
     def _llm_plan(task: ResearchTask, qwen: QwenGateway) -> list[dict[str, str]]:
@@ -299,9 +445,23 @@ class RetrievalCleaner:
                 else:
                     half_life = 180 if item.metadata.get("candidate_type") == "news" else 730
                     timeliness = max(15.0, 100.0 * math.exp(-math.log(2) * age / half_life))
-                    max_age = int(task.source_parameters.get("retrieval", {}).get(
-                        "max_age_days", 1095
-                    ))
+                    retrieval = task.source_parameters.get("retrieval", {})
+                    candidate_type = str(item.metadata.get("candidate_type") or "")
+                    if candidate_type in {"news", "community_sentiment"}:
+                        max_age = int(retrieval.get("news_max_age_days", 365))
+                    elif candidate_type == "risk_event":
+                        max_age = int(retrieval.get("risk_max_age_days", 365))
+                    elif candidate_type == "legal_regulation":
+                        max_age = int(retrieval.get("policy_max_age_days", 730))
+                    elif candidate_type in {
+                        "annual_report",
+                        "financial_disclosure",
+                        "disclosure",
+                        "broker_report",
+                    }:
+                        max_age = int(retrieval.get("annual_report_max_age_days", 730))
+                    else:
+                        max_age = int(retrieval.get("max_age_days", 730))
                     if age > max_age and not item.metadata.get("historical_context"):
                         reasons.append("reject:stale")
             except ValueError:
